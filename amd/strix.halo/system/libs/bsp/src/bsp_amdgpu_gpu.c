@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <stdio.h>
+#include <ewoksys/kernel_tic.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <stdlib.h>
@@ -174,7 +175,6 @@ static uint32_t _dyn_code_n;
 static uint32_t _dyn_code_used; /* bytes */
 static volatile int _init_lock;
 static volatile int _gpu_lock;
-
 /* The LLM image has ~150 distinct tensors.  A 64-entry cache thrashed the
  * PTE cache on every layer, so size it for the whole model plus scratch. */
 #define GART_CACHE_MAX 512u
@@ -1045,23 +1045,6 @@ static uint32_t emit_compute_state_l(volatile uint32_t *ring, uint32_t pos,
     uint32_t ud[2] = { (uint32_t)karg_mc, (uint32_t)(karg_mc >> 32) };
     return emit_sh_regs(ring, pos, 0x1be0u, ud, 2);
 }
-static uint32_t emit_compute_state(volatile uint32_t *ring, uint32_t pos,
-        uint64_t shader_mc, uint32_t rsrc1, uint32_t rsrc2, uint32_t rsrc3) {
-    return emit_compute_state_l(ring, pos, shader_mc, rsrc1, rsrc2, rsrc3,
-            _karg_mc, 64, 1, 1);
-}
-static uint32_t emit_fill_state(volatile uint32_t *ring, uint32_t pos) {
-    return emit_compute_state(ring, pos, _shader_mc,
-            FILL32_RSRC1, FILL32_RSRC2, FILL32_RSRC3);
-}
-static uint32_t emit_add3_state(volatile uint32_t *ring, uint32_t pos) {
-    return emit_compute_state(ring, pos, _add3_shader_mc,
-            ADD3_RSRC1, ADD3_RSRC2, ADD3_RSRC3);
-}
-static uint32_t emit_copy_rect_state(volatile uint32_t *ring, uint32_t pos) {
-    return emit_compute_state(ring, pos, _copy_shader_mc,
-            COPY_RECT_RSRC1, COPY_RECT_RSRC2, COPY_RECT_RSRC3);
-}
 static uint32_t emit_dispatch(volatile uint32_t *ring, uint32_t pos,
         uint32_t groups) {
     ring[pos++] = 0xC0031502u;
@@ -1271,6 +1254,11 @@ static uint64_t gart_map_phys_flags(uint64_t phy, uint32_t bytes, bool vram) {
     for(uint32_t i = 0; i < pages; i++)
         gart[slot + i] = (page_base + (uint64_t)i * 4096ULL) | flags;
     __sync_synchronize();
+    /* Flush the posted GART PTE writes before the GCVM invalidation request. */
+    if(pages > 0) {
+        (void)gart[slot];
+        (void)gart[slot + pages - 1u];
+    }
     uint32_t inv_req = 1u | 0x00f80000u;
     bsp_amdgpu_wreg(_gc0 + 0x16c0u, inv_req);
     for(int i = 0; i < 100000; i++) {
@@ -1963,6 +1951,14 @@ static void gpu_submit_lock(void) {
 static void gpu_submit_unlock(void) {
     __sync_lock_release(&_gpu_lock);
 }
+static uint32_t _karg_slot_next;
+static inline uint32_t alloc_karg_slot(void) {
+    uint32_t slot = _karg_slot_next;
+    _karg_slot_next = (_karg_slot_next + 1u) % KARG_SLOT_MAX;
+    return slot;
+}
+static void write_karg_slot(uint32_t slot, const void* karg, uint32_t karg_bytes);
+
 static int wait_fence(volatile uint32_t *fence, uint32_t fv, int timeout_ms) {
     /* Short spin window for sub-100us jobs, then park on the timer.
        The old 200k-pause + usleep(10) design busy-spun the entire GPU
@@ -1976,12 +1972,15 @@ static int wait_fence(volatile uint32_t *fence, uint32_t fv, int timeout_ms) {
         __asm__ __volatile__("pause");
 #endif
     }
-    for(int i = 0; i < timeout_ms; i++) {
+    uint64_t deadline = kernel_tic_ms(0) + (uint64_t)timeout_ms;
+    while(kernel_tic_ms(0) < deadline) {
         if(*fence == fv)
             return 0;
-        usleep(1000);
+        usleep(500);
     }
-    return *fence == fv ? 0 : -3;
+    if(*fence == fv)
+        return 0;
+    return -3;
 }
 
 /* Monotonic fence wait: later releases may overwrite the same word before a
@@ -1994,12 +1993,15 @@ static int wait_fence_ge(volatile uint32_t *fence, uint32_t fv, int timeout_ms) 
         __asm__ __volatile__("pause");
 #endif
     }
-    for(int i = 0; i < timeout_ms; i++) {
+    uint64_t deadline = kernel_tic_ms(0) + (uint64_t)timeout_ms;
+    while(kernel_tic_ms(0) < deadline) {
         if((int32_t)(*fence - fv) >= 0)
             return 0;
-        usleep(1000);
+        usleep(500);
     }
-    return (int32_t)(*fence - fv) >= 0 ? 0 : -3;
+    if((int32_t)(*fence - fv) >= 0)
+        return 0;
+    return -3;
 }
 
 static int32_t fill_phys_impl(uint64_t phys, uint32_t bytes,
@@ -2011,14 +2013,12 @@ static int32_t fill_phys_impl(uint64_t phys, uint32_t bytes,
     if(gva == 0)
         return -2;
     volatile uint32_t *ring = _comp_ring;
-    volatile uint32_t *karg =
-            (volatile uint32_t *)(_vram + COMP_KARG_OFF);
     volatile uint32_t *fence =
             (volatile uint32_t *)(_wb_va + MES_WB_FENCE);
-    karg[0] = (uint32_t)gva;
-    karg[1] = (uint32_t)(gva >> 32);
-    karg[2] = words;
-    karg[3] = value;
+    uint32_t karg[4] = { (uint32_t)gva, (uint32_t)(gva >> 32), words, value };
+    uint32_t kslot = alloc_karg_slot();
+    write_karg_slot(kslot, karg, (uint32_t)sizeof(karg));
+    uint64_t kmc = comp_mc(COMP_KARG_OFF + (uint64_t)kslot * KARG_SLOT_BYTES);
     *fence = 0;
     __sync_synchronize();
     const uint32_t ring_words = CP_RING_SIZE / 4u;
@@ -2038,7 +2038,8 @@ static int32_t fill_phys_impl(uint64_t phys, uint32_t bytes,
     }
     uint32_t pos = off;
     pos = emit_cache_flush(ring, pos);
-    pos = emit_fill_state(ring, pos);
+    pos = emit_compute_state_l(ring, pos, _shader_mc,
+            FILL32_RSRC1, FILL32_RSRC2, FILL32_RSRC3, kmc, 64, 1, 1);
     uint32_t groups = (words + 63u) / 64u;
     pos = emit_dispatch(ring, pos, groups);
     uint32_t fv = ++_fence_seq;
@@ -2089,18 +2090,17 @@ static int32_t add3_phys_impl(uint64_t a_phys, uint64_t b_phys,
         return -2;
     }
     volatile uint32_t *ring = _comp_ring;
-    volatile uint32_t *karg =
-            (volatile uint32_t *)(_vram + COMP_KARG_OFF);
     volatile uint32_t *fence =
             (volatile uint32_t *)(_wb_va + MES_WB_FENCE);
-    karg[0] = (uint32_t)ga;
-    karg[1] = (uint32_t)(ga >> 32);
-    karg[2] = (uint32_t)gb;
-    karg[3] = (uint32_t)(gb >> 32);
-    karg[4] = (uint32_t)gc;
-    karg[5] = (uint32_t)(gc >> 32);
-    karg[6] = words;
-    karg[7] = 0;
+    uint32_t karg[8] = {
+        (uint32_t)ga, (uint32_t)(ga >> 32),
+        (uint32_t)gb, (uint32_t)(gb >> 32),
+        (uint32_t)gc, (uint32_t)(gc >> 32),
+        words, 0
+    };
+    uint32_t kslot = alloc_karg_slot();
+    write_karg_slot(kslot, karg, (uint32_t)sizeof(karg));
+    uint64_t kmc = comp_mc(COMP_KARG_OFF + (uint64_t)kslot * KARG_SLOT_BYTES);
     *fence = 0;
     __sync_synchronize();
     const uint32_t ring_words = CP_RING_SIZE / 4u;
@@ -2120,7 +2120,8 @@ static int32_t add3_phys_impl(uint64_t a_phys, uint64_t b_phys,
     }
     uint32_t pos = off;
     pos = emit_cache_flush(ring, pos);
-    pos = emit_add3_state(ring, pos);
+    pos = emit_compute_state_l(ring, pos, _add3_shader_mc,
+            ADD3_RSRC1, ADD3_RSRC2, ADD3_RSRC3, kmc, 64, 1, 1);
     uint32_t groups = (words + 63u) / 64u;
     pos = emit_dispatch(ring, pos, groups);
     uint32_t fv = ++_fence_seq;
@@ -2181,22 +2182,16 @@ static int32_t copy_rect_phys_impl(uint64_t src_phys, uint32_t src_pitch,
         return -2;
     }
     volatile uint32_t *ring = _comp_ring;
-    volatile uint32_t *karg =
-            (volatile uint32_t *)(_vram + COMP_KARG_OFF);
     volatile uint32_t *fence =
             (volatile uint32_t *)(_wb_va + MES_WB_FENCE);
-    karg[0] = (uint32_t)sgva;
-    karg[1] = (uint32_t)(sgva >> 32);
-    karg[2] = (uint32_t)dgva;
-    karg[3] = (uint32_t)(dgva >> 32);
-    karg[4] = sx;
-    karg[5] = sy;
-    karg[6] = dx;
-    karg[7] = dy;
-    karg[8] = w;
-    karg[9] = h;
-    karg[10] = spitch;
-    karg[11] = dpitch;
+    uint32_t karg[12] = {
+        (uint32_t)sgva, (uint32_t)(sgva >> 32),
+        (uint32_t)dgva, (uint32_t)(dgva >> 32),
+        sx, sy, dx, dy, w, h, spitch, dpitch
+    };
+    uint32_t kslot = alloc_karg_slot();
+    write_karg_slot(kslot, karg, (uint32_t)sizeof(karg));
+    uint64_t kmc = comp_mc(COMP_KARG_OFF + (uint64_t)kslot * KARG_SLOT_BYTES);
     *fence = 0;
     __sync_synchronize();
     const uint32_t ring_words = CP_RING_SIZE / 4u;
@@ -2234,7 +2229,7 @@ static int32_t copy_rect_phys_impl(uint64_t src_phys, uint32_t src_pitch,
     uint32_t pos = off;
     pos = emit_cache_flush(ring, pos);
     pos = emit_compute_state_l(ring, pos, shader_mc, rsrc1, rsrc2, rsrc3,
-            _karg_mc, 64, 1, 1);
+            kmc, 64, 1, 1);
     uint32_t gx = use_vec ? (w + 255u) / 256u : (w + 63u) / 64u;
     pos = emit_dispatch_xy(ring, pos, gx, h);
     uint32_t fv = ++_fence_seq;
@@ -2306,6 +2301,10 @@ static uint64_t resolve_shader_mc(const uint32_t* code, uint32_t code_words) {
     for(uint32_t i = 0; i < code_words; i++)
         dst[i] = code[i];
     __sync_synchronize();
+    if(code_words > 0) {
+        (void)dst[0];
+        (void)dst[code_words - 1u];
+    }
     _dyn_code[_dyn_code_n].src = code;
     _dyn_code[_dyn_code_n].words = code_words;
     _dyn_code[_dyn_code_n].mc = comp_mc(DYN_SHADER_OFF + off);
@@ -2329,6 +2328,13 @@ static void write_karg_slot(uint32_t slot, const void* karg,
             v |= (uint64_t)ks[i * 8u + j] << (8u * j);
         kb[i] = v;
     }
+    __sync_synchronize();
+    /* Force the posted VRAM BAR writes to complete before the doorbell write
+     * to the separate MMIO BAR can reach the CP. */
+    if(kq > 0)
+        (void)kb[0];
+    if(kq > 1)
+        (void)kb[kq - 1u];
 }
 
 static int32_t launch_impl(const uint32_t* code, uint32_t code_words,
@@ -2348,7 +2354,9 @@ static int32_t launch_impl(const uint32_t* code, uint32_t code_words,
     uint64_t shader_mc = resolve_shader_mc(code, code_words);
     if(shader_mc == 0)
         return -1;
-    write_karg_slot(0, karg, karg_bytes);
+    uint32_t kslot = alloc_karg_slot();
+    write_karg_slot(kslot, karg, karg_bytes);
+    uint64_t kmc = comp_mc(COMP_KARG_OFF + (uint64_t)kslot * KARG_SLOT_BYTES);
     volatile uint32_t *ring = _comp_ring;
     volatile uint32_t *fence =
             (volatile uint32_t *)(_wb_va + MES_WB_FENCE);
@@ -2372,7 +2380,7 @@ static int32_t launch_impl(const uint32_t* code, uint32_t code_words,
     uint32_t pos = off;
     pos = emit_cache_flush(ring, pos);
     pos = emit_compute_state_l(ring, pos, shader_mc,
-            rsrc1, rsrc2, rsrc3, _karg_mc, local_x, local_y, local_z);
+            rsrc1, rsrc2, rsrc3, kmc, local_x, local_y, local_z);
     pos = emit_dispatch_xyz(ring, pos, groups_x, groups_y, groups_z);
     uint32_t fv = ++_fence_seq;
     if(fv == 0)
@@ -2416,7 +2424,7 @@ int32_t bsp_amdgpu_gpu_launch(const uint32_t* code, uint32_t code_words,
  * after another, while the CPU gets the next submission ready in the
  * meantime.  Each staged dispatch gets its own karg slot: the previous kernel
  * may still be reading its arguments from the slot it was launched with. */
-static uint32_t _staged_fence, _submitted_fence, _staged_slot;
+static uint32_t _staged_fence, _submitted_fence;
 static uint32_t _staged_wptr_before;
 
 static int32_t launch_staged_impl(const bsp_amdgpu_gpu_launch_t* d,
@@ -2438,8 +2446,7 @@ static int32_t launch_staged_impl(const bsp_amdgpu_gpu_launch_t* d,
     uint64_t shader_mc = resolve_shader_mc(d->code, d->code_words);
     if(shader_mc == 0)
         return -1;
-    uint32_t slot = _staged_slot;
-    _staged_slot = (_staged_slot + 1u) % KARG_SLOT_MAX;
+    uint32_t slot = alloc_karg_slot();
     write_karg_slot(slot, d->karg, d->karg_bytes);
     volatile uint32_t *ring = _comp_ring;
     const uint32_t ring_words = CP_RING_SIZE / 4u;
