@@ -16,6 +16,18 @@ x86），完成度各不相同。
 > 纯 QEMU 开发流程的推荐起点是仓库根目录的 `porting.qemu/`，而不是
 > `hardwares/` 下的某个目标。快速上手见顶层 `README.md`。
 
+## 平台移植规范（摘要）
+
+所有新板级移植必须遵循主仓库中的完整 [EwokOS 新平台移植规范](../skills/ewokos-new-platform-porting/SKILL.zh.md)（英文版 [SKILL.md](../skills/ewokos-new-platform-porting/SKILL.md)，位于 `skills/ewokos-new-platform-porting/`）。核心要求：
+
+- **非必要不修改公共代码**：移植代码放 `hardwares/<target>/`；公共层改动只做通用正确性修复或平台无关能力/弱符号钩子；禁止机器名宏、板级分支和单板 override。
+- **驱动/总线优先接入全局框架**：复用共享 VFS/显示/网络/USB/GPIO/HID 框架与 `bsp_*` 契约；接口协议保持平台无关，不造平行框架或以单板需求修改公共接口语义。
+- **统一编译与打包**：板级 `kernel/config.mk`+`Makefile`+`make.bsp` 使用平台 make 规则，板级 `system/make.inc`+`Makefile` 分层构建（`basic`/`network`/`gui`/`x`→`final`，产物在 `system/build_$(ARCH)/$(HW)/`）；不写死宿主绝对路径或本机私有默认路径。
+- **平台必须实现的功能**：内核 BSP 的启动/CPU 入口、`sys_info_init_arch`/`arch_vm`/`kalloc_arch`、UART、中断/定时器、启动存储读取（`sd_init` 加 bootfs 或 SD 读钩子）；用户态 libbsp 的 5 个 `bsp_init_*`、`bsp_sd_init`、`bsp_bootfs_*`、`bsp_nvme_*`（无该硬件时可返回失败桩但符号不可缺）；按硬件能力实现的 `bsp_eth_*`、`bsp_gpio_*`、`bsp_fb_*`/`displayd_t`、`bsp_usb_*` 等契约仅在启用对应能力时要求。
+- **启动与启动介质**：内核由 loader 放到 `LOAD_ADDRESS` 并传 bootinfo；遵循共享 init 流程（`core`/`vfsd`/`sdfsd`/bootfs/`switchroot`/profile/rescue）；根文件系统 ext2/ext3（`mke2fs -b 4096 -I 128`）、`rootfs = auto|self|sd|usb|nvme`，GPT 分区不能只看类型 GUID，内核与用户态启动读钩子保持同步。
+- **ABI 与兼容性**：公共头经 `KERNEL_H` 暂存；syscall 编号只增不改并保留废弃槽；`sys_info_t`/`sys_state_t` 仅尾部追加且 `proc_info[]` 保持最后；配置/页大小/SMP/ABI 变化时内核与全部用户态同批重建。
+- **调试与验证**：串口日志/阶段钩子、QEMU GDB/反汇编、真机高风险操作守卫（明确用户许可+看门狗/一次性引导回退）、测试等待同时匹配成功与终态失败标记、先在 RAMFS/QEMU 等易失路径验证再写持久介质、真机/仿真双分支构建与 md5 对拍；板级 `README.md` 必须包含完成进度/状态、编译方法、更新/部署方案、回归测试流程，并随每次平台代码更新同步更新。
+
 ## 目录结构
 
 ```text

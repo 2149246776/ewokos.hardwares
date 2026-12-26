@@ -19,6 +19,18 @@ stages of completeness.
 > `porting.qemu/` at the repository root, not a target under `hardwares/`. See
 > the top-level `README.md` for that quick start.
 
+## Platform Porting Specification (Summary)
+
+All new board ports must follow the full [EwokOS new-platform porting specification](../skills/ewokos-new-platform-porting/SKILL.md) in the main repository (`skills/ewokos-new-platform-porting/`; Chinese version `SKILL.zh.md`). Key requirements:
+
+- **Minimal shared-code changes**: keep port code in `hardwares/<target>/`; shared changes must be generic/platform-agnostic; machine-name macros, board branches, and per-board overrides are forbidden.
+- **Use global frameworks**: drivers/buses go through shared VFS/display/network/USB/GPIO/HID frameworks and `bsp_*` contracts; no parallel frameworks or board-specific interface semantics.
+- **Unified build and packaging**: board `kernel/config.mk`+`Makefile`+`make.bsp` using platform make rules, and board `system/make.inc`+`Makefile` (`basic`/`network`/`gui`/`x`→`final`; artifacts under `system/build_$(ARCH)/$(HW)/`); no host absolute paths or private build defaults.
+- **Mandatory functions**: kernel BSP boot/CPU entry, `sys_info_init_arch`/`arch_vm`/`kalloc_arch`, UART, interrupts/timers, boot storage read (`sd_init` plus bootfs or SD hooks); libbsp implements all 5 `bsp_init_*`, `bsp_sd_init`, `bsp_bootfs_*`, and `bsp_nvme_*` (failure stubs allowed when unused); feature contracts (`bsp_eth_*`, `bsp_gpio_*`, `bsp_fb_*`/`displayd_t`, `bsp_usb_*`, etc.) are required only when that capability is enabled.
+- **Boot and media**: kernel loaded at `LOAD_ADDRESS` with bootinfo; shared init path (`core`/`vfsd`/`sdfsd`/bootfs/`switchroot`/profiles/rescue); ext2/ext3 root (`mke2fs -b 4096 -I 128`), `rootfs = auto|self|sd|usb|nvme`, GPT partitions validated beyond type GUID, kernel/userland boot read hooks kept in sync.
+- **ABI and compatibility**: shared headers staged via `KERNEL_H`; syscall numbers append-only with reserved slots; `sys_info_t`/`sys_state_t` tail-append only and `proc_info[]` last; kernel and all userland rebuilt together for config/page-size/SMP/ABI changes.
+- **Debug and verification**: serial logs/stage hooks, QEMU GDB/disassembly, high-risk real-hardware guard (explicit user consent + watchdog/one-shot fallback), waits matching both success and terminal failure markers, validation on RAMFS/QEMU before persistent media, dual-branch builds/md5 checks, and a board `README.md` that records progress/status, build, update/deployment, and regression test flow and is updated with every platform code change.
+
 ## Directory Layout
 
 ```text
