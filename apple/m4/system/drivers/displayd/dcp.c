@@ -159,6 +159,13 @@ int dcp_connect_dptx(dcp_dev_t *dcp)
     return 0;
 }
 
+int dcp_set_hpd(dcp_dev_t *dcp, bool hpd)
+{
+    if (!dcp || !dcp->dptx_ep || !dcp->phy)
+        return -1;
+    return dcp_dptx_hpd(dcp->dptx_ep, 0, hpd);
+}
+
 int dcp_work(dcp_dev_t *dcp)
 {
     return afk_epic_work(dcp->afk, -1);
@@ -305,8 +312,9 @@ dcp_dev_t *dcp_init(const display_config_t *cfg)
         printf("dcp: failed to create firmware mappings\n");
         goto out_iovad;
     }
-    if (ret > 0) {
-        pmgr_reset(dcp_die, dcp_pmgr_dev);
+    if (ret > 0 || m4_mini) {
+        if (pmgr_reset(dcp_die, dcp_pmgr_dev) < 0)
+            printf("dcp: warning: PMGR reset failed for %s\n", dcp_pmgr_dev);
     }
 
     kboot_set_chosen("asahi,display-progress", "asc-init");

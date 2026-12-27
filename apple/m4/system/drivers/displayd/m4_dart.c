@@ -328,6 +328,10 @@ u64 dart_vm_base(dart_dev_t* dart) {
     return dart ? dart->vm_base : 0;
 }
 
+u64 dart_dva_base(dart_dev_t* dart) {
+    return dart ? dart->dva_base : 0;
+}
+
 int dart_add_stream(dart_dev_t* dart, u32 sid) {
     if (!dart || !dart->l1[0] || sid >= 32 || dart->n_extra_sids >= 32)
         return -1;

@@ -14,6 +14,8 @@
 #include "utils.h"
 #include "m4_plat.h"
 
+#define RTKIT_SYSLOG 1
+
 #define rtkit_printf(...)                                                                          \
     do {                                                                                           \
         debug_printf("rtkit(%s): ", rtk->name);                                                    \
@@ -36,8 +38,8 @@
 #define MSG_BUFFER_REQUEST_IOVA GENMASK(41, 0)
 
 #define MSG_SYSLOG_INIT           8
-#define MSG_SYSLOG_INIT_ENTRYSIZE GENMASK(39, 24)
-#define MSG_SYSLOG_INIT_COUNT     GENMASK(15, 0)
+#define MSG_SYSLOG_INIT_ENTRYSIZE GENMASK(31, 24)
+#define MSG_SYSLOG_INIT_COUNT     GENMASK(7, 0)
 #define MSG_SYSLOG_LOG            5
 #define MSG_SYSLOG_LOG_INDEX      GENMASK(7, 0)
 
@@ -518,11 +520,22 @@ int rtkit_recv(rtkit_dev_t *rtk, struct rtkit_message *msg)
 #ifdef RTKIT_SYSLOG
                     {
                         u64 index = FIELD_GET(MSG_SYSLOG_LOG_INDEX, msg->msg);
-                        u64 stride = rtk->syslog_size + sizeof(struct syslog_log);
-                        struct syslog_log *log = rtk->syslog_bfr.bfr + stride * index;
-                        rtkit_printf("syslog: [%s]%s", log->context, log->msg);
-                        if (log->msg[strlen(log->msg) - 1] != '\n')
-                            printf("\n");
+                        u64 msg_size = rtk->syslog_size;
+                        if (rtk->syslog_bfr.bfr && msg_size >= 16 && msg_size <= 512) {
+                            u64 stride = msg_size + 0x20;
+                            if ((index + 1) * stride <= rtk->syslog_bfr.sz) {
+                                u8 *ent = (u8 *)rtk->syslog_bfr.bfr + stride * index;
+                                char ctx[25], body[513];
+                                memcpy(ctx, ent + 8, 24);
+                                ctx[24] = 0;
+                                memcpy(body, ent + 32, msg_size);
+                                body[msg_size] = 0;
+                                rtkit_printf("syslog: [%s]%s", ctx, body);
+                                size_t bl = strlen(body);
+                                if (!bl || body[bl - 1] != '\n')
+                                    printf("\n");
+                            }
+                        }
                     }
 #endif
                         if (rtkit_deadline_expired(rtk) || !asc_send(rtk->asc, &asc_msg))

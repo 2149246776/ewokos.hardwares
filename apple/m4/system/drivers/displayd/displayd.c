@@ -48,6 +48,7 @@ static u32 g_ext_pd_port;
 static int g_ext_hpd_state = -1;
 static int g_usb4_started[BSP_USBPD_PORTS];
 static int g_dp_audio_on;
+static u32 g_color_max_bpp = 32;
 static pthread_mutex_t g_dcp_io_lock = PTHREAD_MUTEX_INITIALIZER;
 
 #define DP_AUDIO_CMD_OPEN   0x1001
@@ -99,8 +100,10 @@ static void choose_timing(dcp_timing_mode_t* modes, int cnt,
     *best = modes[0];
     for (int i = 1; i < cnt; i++) {
         COMPARE(modes[i].valid, best->valid);
-        /* Byte 0 bit 6 marks standard modes the firmware adds on its own
-         * (not from the sink EDID). Prefer real sink timings. */
+        /* Prefer natural sink modes (flags 0), then non-firmware-synthetic
+         * modes (bit 6 clear); some EDID entries carry extra flag bits and
+         * are rejected by the firmware/Linux (e.g. 4K@75 vblank < 300us). */
+        COMPARE(modes[i].pad[0] == 0, best->pad[0] == 0);
         COMPARE((modes[i].pad[0] & 0x40u) == 0, (best->pad[0] & 0x40u) == 0);
         COMPARE(modes[i].width, best->width);
         COMPARE(modes[i].height, best->height);
@@ -110,11 +113,13 @@ static void choose_timing(dcp_timing_mode_t* modes, int cnt,
     printf("displayd: timing %dx%d valid=%u fps=", best->width,
             best->height, best->valid);
     print_fps(best->fps);
-    printf("\n");
+    printf(" pad=%02x%02x%02x%02x%02x%02x%02x%02x\n",
+            best->pad[0], best->pad[1], best->pad[2], best->pad[3],
+            best->pad[4], best->pad[5], best->pad[6], best->pad[7]);
 }
 
 static void choose_color(dcp_color_mode_t* modes, int cnt,
-        dcp_color_mode_t* best) {
+        dcp_color_mode_t* best, u32 max_bpp) {
     for (int i = 0; i < cnt; i++)
         printf("displayd: color[%d] valid=%u colorimetry=%u eotf=%u enc=%u bpp=%u\n",
                 i, modes[i].valid, modes[i].colorimetry, modes[i].eotf,
@@ -127,7 +132,7 @@ static void choose_color(dcp_color_mode_t* modes, int cnt,
     *best = modes[0];
     for (int i = 1; i < cnt; i++) {
         COMPARE(modes[i].valid, best->valid);
-        COMPARE(modes[i].bpp <= 32, best->bpp <= 32);
+        COMPARE(modes[i].bpp <= max_bpp, best->bpp <= max_bpp);
         COMPARE(modes[i].bpp, best->bpp);
         COMPARE(-(long)modes[i].colorimetry, -(long)best->colorimetry);
         COMPARE(-(long)modes[i].encoding, -(long)best->encoding);
@@ -166,8 +171,10 @@ static u64 map_framebuffer_iova(dcp_dev_t* dcp, u64 pa, u64 size) {
         dart_unmap(dcp->dart_disp, (uintptr_t)iova_disp, (size_t)size);
         return 0;
     }
-    printf("displayd: fb mapped iova=0x%lx pa=0x%lx size=0x%lx\n", iova_dcp, pa, size);
-    return iova_dcp;
+    u64 dva = iova_dcp | dart_dva_base(dcp->dart_dcp);
+    printf("displayd: fb mapped iova=0x%lx dva=0x%lx pa=0x%lx size=0x%lx\n",
+            iova_dcp, dva, pa, size);
+    return dva;
 }
 
 static void publish_fb_geometry(u32 w, u32 h, u32 bpp, u32 fmt) {
@@ -179,7 +186,7 @@ static void publish_fb_geometry(u32 w, u32 h, u32 bpp, u32 fmt) {
     }
     s->fb_w = w;
     s->fb_h = h;
-    s->fb_pitch = w * 4;
+    s->fb_pitch = (w * 4u + 63u) & ~63u;
     s->fb_bpp = bpp;
     s->fb_format = fmt;
     s->fb_owner = 0;
@@ -190,16 +197,12 @@ static void publish_fb_geometry(u32 w, u32 h, u32 bpp, u32 fmt) {
 }
 
 static u64 displayd_prepare_fb(u32 w, u32 h) {
-    u64 need = ((u64)w * h * 4ULL + 0x3fffULL) & ~0x3fffULL;
+    u64 stride = ((u64)w * 4ULL + 63ULL) & ~63ULL;
+    u64 need = (stride * h + 0x3fffULL) & ~0x3fffULL;
     if (need == 0)
         return 0;
     u64 pa = 0;
     if (fb_dma_va && fb_dma_size >= need) {
-        pa = fb_phys;
-    }
-    else if (!fb_dma_va && fb_fw_phys && fb_fw_size >= need) {
-        fb_phys = fb_fw_phys;
-        fb_size = fb_fw_size;
         pa = fb_phys;
     }
     else {
@@ -237,6 +240,21 @@ static u64 displayd_prepare_fb(u32 w, u32 h) {
     return dva;
 }
 
+static void displayd_fill_layer(dcp_layer_t* layer, u64 fb_dva,
+        const dcp_timing_mode_t* t) {
+    memset(layer, 0, sizeof(*layer));
+    layer->planes[0].addr = fb_dva;
+    layer->planes[0].stride = (t->width * 4u + 63u) & ~63u;
+    layer->planes[0].addr_format = ADDR_PLANAR;
+    layer->plane_cnt = 1;
+    layer->width = t->width;
+    layer->height = t->height;
+    layer->surface_fmt = FMT_BGRA;
+    layer->colorspace = 2;
+    layer->eotf = EOTF_GAMMA_SDR;
+    layer->transform = XFRM_NONE;
+}
+
 static int displayd_program_mode(int timing_cnt, int color_cnt) {
     int ret;
     dcp_timing_mode_t* tmodes = NULL;
@@ -263,35 +281,75 @@ static int displayd_program_mode(int timing_cnt, int color_cnt) {
         return -1;
     }
     dcp_color_mode_t cbest;
-    choose_color(cmodes, color_cnt, &cbest);
-    if (!cbest.valid || cbest.bpp < 24 || cbest.bpp > 32) {
+    choose_color(cmodes, color_cnt, &cbest, g_color_max_bpp);
+    if (!cbest.valid || cbest.bpp < 24 || cbest.bpp > g_color_max_bpp) {
         printf("displayd: invalid color mode\n");
         return -1;
     }
 
-    if ((ret = dcp_ib_set_mode(g_iboot, &tbest, &cbest)) < 0) {
-        printf("displayd: set_mode failed %d, retrying\n", ret);
-        mdelay(500);
-        ret = dcp_ib_set_mode(g_iboot, &tbest, &cbest);
-        if (ret < 0) {
-            printf("displayd: set_mode failed twice %d\n", ret);
-            return -1;
+    dcp_layer_t layer;
+    displayd_fill_layer(&layer, fb_dva, &tbest);
+
+    /* Bring-up mirrors the bootloader: give the pipe a surface before
+     * powering it on, then refresh HPD/modes, set the mode and program the
+     * surface again for the new geometry. */
+    ret = dcp_ib_set_surface(g_iboot, &layer);
+    if (ret < 0) {
+        printf("displayd: pre-power set_surface failed %d\n", ret);
+        return -1;
+    }
+    printf("displayd: pre-power surface set ret=%d\n", ret);
+
+    if ((ret = dcp_ib_set_power(g_iboot, true)) < 0) {
+        printf("displayd: set_power(true) failed %d\n", ret);
+        return -1;
+    }
+    mdelay(100);
+
+    int rt_cnt = 0, rc_cnt = 0;
+    int rhpd = dcp_ib_get_hpd(g_iboot, &rt_cnt, &rc_cnt);
+    printf("displayd: post-power hpd=%d timing=%d color=%d\n",
+            rhpd, rt_cnt, rc_cnt);
+    if (rhpd > 0 && rt_cnt > 0 && rc_cnt > 0) {
+        dcp_timing_mode_t* rtm = NULL;
+        ret = dcp_ib_get_timing_modes(g_iboot, &rtm);
+        if (ret == rt_cnt) {
+            dcp_timing_mode_t rbest;
+            choose_timing(rtm, ret, &rbest);
+            if (rbest.valid && rbest.width && rbest.height) {
+                tbest = rbest;
+            }
+        }
+        dcp_color_mode_t* rcm = NULL;
+        ret = dcp_ib_get_color_modes(g_iboot, &rcm);
+        if (ret == rc_cnt) {
+            dcp_color_mode_t rcb;
+            choose_color(rcm, ret, &rcb, g_color_max_bpp);
+            if (rcb.valid && rcb.bpp >= 24 && rcb.bpp <= g_color_max_bpp) {
+                cbest = rcb;
+            }
+        }
+        if (tbest.valid && tbest.width <= 8192 && tbest.height <= 8192) {
+            u64 refb = displayd_prepare_fb(tbest.width, tbest.height);
+            if (refb) {
+                fb_dva = refb;
+                displayd_fill_layer(&layer, fb_dva, &tbest);
+            }
         }
     }
-    printf("displayd: mode set %dx%d\n", tbest.width, tbest.height);
 
-    dcp_layer_t layer;
-    memset(&layer, 0, sizeof(layer));
-    layer.planes[0].addr = fb_dva;
-    layer.planes[0].stride = tbest.width * 4;
-    layer.planes[0].addr_format = ADDR_PLANAR;
-    layer.plane_cnt = 1;
-    layer.width = tbest.width;
-    layer.height = tbest.height;
-    layer.surface_fmt = FMT_w30r;
-    layer.colorspace = 2;
-    layer.eotf = EOTF_GAMMA_SDR;
-    layer.transform = XFRM_NONE;
+    for (int i = 0; i < 5; i++) {
+        ret = dcp_ib_set_mode(g_iboot, &tbest, &cbest);
+        if (ret >= 0)
+            break;
+        printf("displayd: set_mode failed %d (try %d)\n", ret, i + 1);
+        mdelay(200);
+    }
+    if (ret < 0) {
+        printf("displayd: set_mode failed %d\n", ret);
+        return -1;
+    }
+    printf("displayd: mode set %dx%d\n", tbest.width, tbest.height);
 
     ret = dcp_ib_set_surface(g_iboot, &layer);
     if (ret < 0) {
@@ -299,8 +357,9 @@ static int displayd_program_mode(int timing_cnt, int color_cnt) {
         return -1;
     }
     printf("displayd: surface set ret=%d\n", ret);
+    u32 fb_stride = (tbest.width * 4u + 63u) & ~63u;
     publish_fb_geometry(tbest.width, tbest.height, cbest.bpp,
-            APPLE_M4_FB_FMT_W30R);
+            APPLE_M4_FB_FMT_BGRA);
     {
         /* timing fps is 16.16 fixed point: derive the final presentation
            period from the negotiated mode instead of a fixed constant */
@@ -329,7 +388,7 @@ static int displayd_program_mode(int timing_cnt, int color_cnt) {
     _fb_info.height = tbest.height;
     _fb_info.vwidth = tbest.width;
     _fb_info.vheight = tbest.height;
-    _fb_info.pitch = tbest.width * 4;
+    _fb_info.pitch = fb_stride;
     _fb_info.depth = 32;
     _fb_info.pointer = (ewokos_addr_t)(uintptr_t)fb_cpu;
     _fb_info.size = (uint32_t)fb_size;
@@ -342,6 +401,19 @@ static int displayd_program_mode(int timing_cnt, int color_cnt) {
     return 0;
 }
 
+static int displayd_wait_pd_hpd(int pd_port, int timeout_ms) {
+    for (int waited = 0; waited < timeout_ms; waited += 100) {
+        bsp_usbpd_port_t ps;
+        memset(&ps, 0, sizeof(ps));
+        if (bsp_usbpd_probe(pd_port, &ps) == 0 && ps.ok &&
+                ((ps.dp_status_rx & (1u << 7)) ||
+                 (ps.data_status & BSP_USBPD_DATA_HPD_LEVEL)))
+            return 1;
+        usleep(100 * 1000);
+    }
+    return 0;
+}
+
 static int displayd_try_bringup(const display_config_t* cfg) {
     printf("displayd: try dcp=%s dptx=%s index=%u\n", cfg->dcp,
             cfg->dptx_phy, cfg->dcp_index);
@@ -349,6 +421,7 @@ static int displayd_try_bringup(const display_config_t* cfg) {
     chip_id = T8132;
     is_mac = 1;
 
+    g_color_max_bpp = cfg->dcp_index == 0 ? 32 : 40;
     g_dcp = dcp_init(cfg);
     if (!g_dcp) {
         printf("displayd: dcp_init failed\n");
@@ -368,33 +441,47 @@ static int displayd_try_bringup(const display_config_t* cfg) {
      * the old slow framebuffer console used to provide this accidentally. */
     mdelay(200);
 
-    if ((ret = dcp_ib_set_power(g_iboot, true)) < 0) {
-        printf("displayd: set_power(true) failed %d\n", ret);
-        return -1;
-    }
-    mdelay(100);
-
     ret = dcp_connect_dptx(g_dcp);
     if (ret < 0) {
         printf("displayd: dcp_connect_dptx failed %d\n", ret);
         return -1;
     }
     printf("displayd: dptx connected\n");
+    if (cfg->pd_port <= 0) {
+        ret = dcp_set_hpd(g_dcp, true);
+        printf("DPTXPort: set_hpd(1) ret=%d\n", ret);
+        if (ret < 0)
+            return -1;
+    }
 
     int timing_cnt = 0, color_cnt = 0, hpd = 0;
-    int pd_hpd_pulsed = 0;
+    int pd_hpd_pulsed = cfg->pd_port <= 0;
+    int pd_wait = cfg->pd_port > 0 ? 50 : 0;
     for (int i = 0; i < 100; i++) {
         if (dcp_work(g_dcp) < 0) {
             printf("displayd: dcp_work failed during HPD wait\n");
             return -1;
         }
-        if (cfg->pd_port > 0 && !pd_hpd_pulsed) {
+        if (!pd_hpd_pulsed) {
             bsp_usbpd_port_t ps;
+            memset(&ps, 0, sizeof(ps));
             if (bsp_usbpd_probe(cfg->pd_port, &ps) == 0 && ps.ok &&
                     ((ps.dp_status_rx & (1u << 7)) ||
                      (ps.data_status & BSP_USBPD_DATA_HPD_LEVEL))) {
                 printf("displayd: PD HPD high observed\n");
                 pd_hpd_pulsed = 1;
+                mdelay(200);
+                int hr = dcp_set_hpd(g_dcp, true);
+                printf("DPTXPort: set_hpd(1) ret=%d\n", hr);
+                if (hr < 0)
+                    return -1;
+            } else {
+                if (--pd_wait <= 0) {
+                    printf("displayd: PD HPD not high\n");
+                    return -1;
+                }
+                usleep(100 * 1000);
+                continue;
             }
         }
         hpd = dcp_ib_get_hpd(g_iboot, &timing_cnt, &color_cnt);
@@ -510,6 +597,17 @@ static int displayd_bringup(void) {
             "left=%d(att=%d pin=%d flip=%d hpd=%d)\n",
             have_right_dp, right_att, right_pin, right_flip, right_hpd,
             have_left_dp, left_att, left_pin, left_flip, left_hpd);
+    if ((have_right_dp && right_att && !right_hpd) ||
+            (have_left_dp && left_att && !left_hpd)) {
+        int pd_port = have_right_dp ? 2 : 1;
+        if (displayd_wait_pd_hpd(pd_port, 3000)) {
+            if (have_right_dp)
+                right_hpd = 1;
+            else
+                left_hpd = 1;
+        }
+        printf("displayd: PD HPD wait right=%d left=%d\n", right_hpd, left_hpd);
+    }
 
     if (have_right_dp && displayd_try_ext(&cfg_ext0, "dcpext0/ATC3") == 0)
         return 0;
@@ -556,11 +654,8 @@ static uint32_t fb_flush_rect(const disp_info_t* fbinfo, const graph_t* g,
         volatile uint32_t* d = dst + (uint32_t)y * pitch_px;
         for (int32_t x = x0; x < x1; x++) {
             uint32_t c = s[x];
-            /* graph pixels are 0xAARRGGBB (memory B,G,R,A); DCP FMT_w30r is
-             * little-endian XRGB2101010: R=[29:20], G=[19:10], B=[9:0]. */
-            d[x] = ((c & 0x00ff0000u) << 6) |
-                   ((c & 0x0000ff00u) << 4) |
-                   ((c & 0xffu) << 2);
+            /* graph pixels are 0xAARRGGBB, matching DCP FMT_BGRA memory order */
+            d[x] = c;
         }
     }
     __asm__ volatile("dsb sy" ::: "memory");
@@ -597,7 +692,7 @@ static void displayd_ext_reconnect(void) {
                 hpd, timing_cnt, color_cnt);
         return;
     }
-    printf("displayd: DP reconnect programming mode\\n");
+    printf("displayd: DP reconnect programming mode\n");
     (void)displayd_program_mode(timing_cnt, color_cnt);
 }
 

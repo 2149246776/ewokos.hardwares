@@ -106,10 +106,11 @@ void dcp_ib_service_init(afk_epic_service_t *service, const char *name, const ch
                          s64 unit)
 {
     dcp_iboot_if_t *iboot = service->intf;
-    if (strncmp("disp0-service", eclass, 32) == 0) {
+    if (strncmp("disp0-service", eclass, 32) == 0 ||
+        strncmp("dispext-service", eclass, 32) == 0) {
         if (iboot->enabled) {
-            printf("dcp-iboot: service init for enabled 'disp0-service' on channel: %d\n",
-                   iboot->channel);
+            printf("dcp-iboot: service init for enabled '%s' on channel: %d\n",
+                   eclass, iboot->channel);
             return;
         }
         iboot->enabled = true;
@@ -122,6 +123,10 @@ void dcp_ib_service_init(afk_epic_service_t *service, const char *name, const ch
 static const afk_epic_service_ops_t iboot_service_ops[] = {
     {
         .name = "disp0-service",
+        .init = dcp_ib_service_init,
+    },
+    {
+        .name = "dispext-service",
         .init = dcp_ib_service_init,
     },
     {},
@@ -223,21 +228,8 @@ static int dcp_ib_cmd(dcp_iboot_if_t *iboot, int op, size_t in_size)
 
 int dcp_ib_set_surface(dcp_iboot_if_t *iboot, dcp_layer_t *layer)
 {
-    if (afk_epic_is_compact(iboot->epic)) {
-        struct {
-            dcp_layer_t layer;
-            u32 unk3;
-            u32 unk4;
-        } PACKED *cmd = (void *)iboot->txcmd.payload;
-        _Static_assert(sizeof(dcp_plane_t) == 44 && sizeof(dcp_layer_t) == 164,
-                       "Compact iBoot surface ABI differs");
-        cmd->layer = *layer;
-        for (size_t i = 0; i < 3; i++)
-            cmd->layer.planes[i].addr &= GENMASK(35, 0);
-        cmd->unk3 = 0;
-        cmd->unk4 = 0;
-        return dcp_ib_cmd(iboot, IBOOT_SET_SURFACE, sizeof(*cmd));
-    }
+    _Static_assert(sizeof(dcp_plane_t) == 44 && sizeof(dcp_layer_t) == 164,
+                   "iBoot surface ABI differs");
     dcp_layer_t *cmd = (void *)iboot->txcmd.payload;
     *cmd = *layer;
 

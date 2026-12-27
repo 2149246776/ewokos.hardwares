@@ -607,15 +607,6 @@ int dcp_dptx_connect(dcp_dptx_if_t *dptx, dptx_phy_t *phy, u32 die, u32 port)
     printf("DPTXPort: request_display ret=%d\n", ret);
     if (ret)
         return ret;
-    if (afk_epic_is_compact(dptx->epic)) {
-        /* M4 firmware only drives the connected sink/link update after AP
-         * HPD is asserted; waiting for link_configured before HPD always
-         * timed out after 2s and delayed displayd past the boot budget. */
-        ret = dptxport_set_hpd(dptx->port[port].service, true);
-        printf("DPTXPort: set_hpd(1) ret=%d\n", ret);
-        if (ret)
-            return ret;
-    }
     return 0;
 }
 

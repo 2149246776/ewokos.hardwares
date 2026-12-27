@@ -168,6 +168,145 @@
 #define PIPEHANDLER_NATIVE_RESET        BIT(12)
 #define PIPEHANDLER_NATIVE_POWER_DOWN   GENMASK(3, 0)
 
+/* T8122 DP registers (from Linux drivers/phy/apple/atc-t8122.c). */
+#define ATCPHY_EVT_USB2_CTL             0x0000
+#define ATCPHY_EVT_USB2_CTL_EVT_EN      BIT(0)
+#define ATCPHY_EVT_USB2_CTL_LOAD_CNT    BIT(3)
+
+#define LN_AUSPMA_TX_TOP_EQ1            0x0050
+#define LN_AUSPMA_TX_TOP_EQ17           0x00d0
+#define LN_AUSPMA_TX_TOP_EQ18           0x00d4
+#define LN_AUSPMA_RX_TOP_EQ1            0x0210
+#define LN_AUSPMA_RX_TOP_EQ17           0x0244
+#define LN_AUSPMA_RX_TOP_EQ18           0x0248
+#define LN_EQ_SWING                     GENMASK(3, 0)
+#define LN_EQ_SWING_LSB                 GENMASK(15, 14)
+#define LN_EQ_SWING_OV                  BIT(28)
+#define LN_EQ_AUTO_CTRL_DP              BIT(20)
+#define LN_EQ_DEEMPH_FIELDS             GENMASK(18, 0)
+
+#define LN_AUSPMA_TX_SHM_MAIN2          0x0004
+#define LN_MAIN2_BYTECLK_SYNC_SEL       BIT(24)
+#define LN_MAIN2_BYTECLK_SYNC_SEL_OV    BIT(25)
+#define LN_MAIN2_BYTECLK_SYNC_EN        BIT(28)
+#define LN_MAIN2_BYTECLK_SYNC_EN_OV     BIT(29)
+
+#define LN_AUSPMA_TX_SHM_MAIN4          0x000c
+#define LN_MAIN4_DIV2_4_EN              GENMASK(25, 24)
+#define LN_MAIN4_DIV2_4_EN_OV           BIT(26)
+
+#define LN_AUSPMA_TX_SHM_MAIN5          0x0010
+#define LN_MAIN5_CLK_EN                 BIT(9)
+#define LN_MAIN5_CLK_EN_OV              BIT(10)
+
+#define LN_AUSPMA_TX_SHM_CLKMON1        0x001c
+#define LN_CLKMON1_HIZ                  BIT(22)
+#define LN_CLKMON1_HIZ_OV               BIT(23)
+
+#define LN_AUSPMA_RX_TOP_TXMODE         0x0160
+#define LN_AUSPMA_RX_TOP_AFE1           0x01d4
+#define LN_AFE1_DIV20_RESET_N_OV        BIT(0)
+#define LN_AFE1_DIV20_RESET_N           BIT(1)
+#define LN_AUSPMA_RX_TOP_DCO1           0x01dc
+#define LN_DCO1_LPBKIN_RECOVERED_DATA   GENMASK(16, 15)
+
+#define LN_AUSPMA_RX_SHM_CTLE2          0x0030
+#define LN_CTLE2_TX_CLK_EN              BIT(10)
+#define LN_CTLE2_TX_CLK_EN_OV           BIT(11)
+
+#define LN_AUSPMA_RX_SHM_DFE101         0x0064
+#define LN_DFE101_DFEH1FB_EN            BIT(2)
+#define LN_DFE101_DFEH1FB_EN_OV         BIT(3)
+#define LN_DFE101_DTVREG_ADJUST_FIELDS  GENMASK(15, 10)
+
+#define LN_AUSPMA_RX_SHM_DFE111         0x0068
+#define LN_DFE111_DTVREG_BIG_EN         BIT(5)
+#define LN_DFE111_DTVREG_BIG_EN_OV      BIT(6)
+#define LN_DFE111_DTVREG_SMALL_EN       BIT(7)
+#define LN_DFE111_DTVREG_SMALL_EN_OV    BIT(8)
+
+#define LN_AUSPMA_RX_SHM_DFE121         0x006c
+#define LN_DFE121_TX_BYTECLK_SYNC_CLR   BIT(9)
+#define LN_DFE121_TX_BYTECLK_SYNC_CLR_OV BIT(10)
+#define LN_DFE121_TX_BYTECLK_SYNC_EN    BIT(11)
+#define LN_DFE121_TX_HRCLK_SEL          BIT(13)
+#define LN_DFE121_TX_HRCLK_SEL_OV       BIT(14)
+#define LN_DFE121_TX_PBIAS_EN           BIT(15)
+#define LN_DFE121_TX_PBIAS_EN_OV        BIT(16)
+
+#define LN_AUSPMA_RX_SHM_SAVOS161       0x00a4
+#define LN_SAVOS161_RXTERM_EN           BIT(0)
+#define LN_SAVOS161_RXTERM_EN_OV        BIT(1)
+
+#define LN_AUSPMA_RX_SHM_TERM191        0x00a8
+#define LN_TERM191_TX_TEST_EN           BIT(15)
+#define LN_TERM191_TX_TEST_EN_OV        BIT(16)
+#define LN_TERM191_TX_EN                BIT(17)
+#define LN_TERM191_TX_EN_OV             BIT(18)
+#define LN_TERM191_TX_DIV2_EN           GENMASK(20, 19)
+#define LN_TERM191_TX_DIV2_EN_OV        BIT(21)
+#define LN_TERM191_TX_DIV2_RST          BIT(22)
+#define LN_TERM191_TX_DIV2_RST_OV       BIT(23)
+
+#define LN_AUSPMA_RX_SHM_VREF221        0x00d4
+#define LN_VREF221_INIT_FIELDS          (GENMASK(20, 16) | GENMASK(12, 7))
+#define LN_VREF221_BIAS_FIELDS          GENMASK(15, 13)
+#define LN_VREF221_EN                   BIT(16)
+#define LN_VREF221_FILTER_ADJUST        GENMASK(19, 18)
+
+#define LN_AUSPMA_RX_SHM_VREF231        0x00d8
+#define LN_VREF231_BOOST_CTRL           GENMASK(1, 0)
+#define LN_VREF231_BOOST_CTRL_OV        BIT(2)
+
+#define LN_AUSPMA_RX_SHM_VREG1          0x00dc
+#define LN_VREG1_DTVREG_POWER_MODE      GENMASK(4, 3)
+
+#define LN_AUSPMA_TX_SHM_LDOCLK1        0x0044
+#define LN_LDOCLK1_VREG_ADJ             GENMASK(10, 6)
+#define LN_LDOCLK1_VREF_EN              BIT(12)
+#define LN_LDOCLK1_VREF_FILTER_BOOST    (GENMASK(18, 17) | GENMASK(15, 14))
+#define LN_LDOCLK1_BYPASS_SMALL         BIT(20)
+#define LN_LDOCLK1_BYPASS_BIG           BIT(22)
+#define LN_LDOCLK1_EN_SMALL             BIT(24)
+#define LN_LDOCLK1_EN_BIG               BIT(26)
+
+#define LN0_AUSPMA_RX_SHM               0xB000
+#define LN0_AUSPMA_TX_SHM               0xD000
+
+#define ACIOPHY_CFG1                    0x000c
+#define ACIOPHY_SLEEP_CTRL_T8122        0x010c
+#define ACIOPHY_TX_SLEEP_BIG(lane)      BIT(lane)
+#define ACIOPHY_TX_SLEEP_BIG_OV(lane)   BIT(2 + (lane))
+#define ACIOPHY_TX_SLEEP_SMALL(lane)    BIT(4 + (lane))
+#define ACIOPHY_TX_SLEEP_SMALL_OV(lane) BIT(6 + (lane))
+#define ACIOPHY_TX_CLAMP(lane)          BIT(8 + (lane))
+#define ACIOPHY_TX_CLAMP_OV(lane)       BIT(10 + (lane))
+#define ACIOPHY_RXTX_SLEEP_BIG(lane)    BIT(lane)
+#define ACIOPHY_RXTX_SLEEP_BIG_OV(lane) BIT(2 + (lane))
+#define ACIOPHY_RXTX_SLEEP_SMALL(lane)  BIT(4 + (lane))
+#define ACIOPHY_RXTX_SLEEP_SMALL_OV(lane) BIT(6 + (lane))
+#define ACIOPHY_RX_SLEEP_BIG(lane)      BIT(6 + (lane))
+#define ACIOPHY_RX_SLEEP_BIG_OV(lane)   BIT(8 + (lane))
+#define ACIOPHY_RX_SLEEP_SMALL(lane)    BIT(10 + (lane))
+#define ACIOPHY_RX_SLEEP_SMALL_OV(lane) BIT(12 + (lane))
+#define ACIOPHY_RX_CLAMP(lane)          BIT(14 + (lane))
+#define ACIOPHY_RX_CLAMP_OV(lane)       BIT(16 + (lane))
+
+#define AUSPLL_BGR_T8122                0x2218
+#define AUSPLL_FREQ_CFG_T8122           0x2234
+#define AUSPLL_FREQ_REFCLK              GENMASK(1, 0)
+#define ACIOPHY_DP_PCLK_STAT_T8122      0x7034
+
+#define AUX_TOP_CTRL                    0x16000
+#define AUX_TOP_PWRDN                   BIT(0)
+#define AUX_SHM_PWR                     0x16400
+#define AUX_SLEEP_SML_OV                BIT(0)
+#define AUX_SLEEP_SML                   BIT(1)
+#define AUX_SLEEP_BIG_OV                BIT(2)
+#define AUX_SLEEP_BIG                   BIT(3)
+#define AUX_CLAMP_OV                    BIT(8)
+#define AUX_CLAMP                       BIT(9)
+
 struct atc_state {
     uintptr_t core;
     uintptr_t lpdptx;
@@ -215,6 +354,9 @@ static void usb2_power_on(void) {
     udelay(10);
     clear32(atc.usb2phy + USB2PHY_CTL, USB2PHY_CTL_PORT_RESET);
     udelay(10);
+    cset(ATCPHY_EVT_USB2_CTL,
+         ATCPHY_EVT_USB2_CTL_LOAD_CNT | ATCPHY_EVT_USB2_CTL_EVT_EN);
+    udelay(10);
     set32(atc.usb2phy + USB2PHY_CTL, USB2PHY_CTL_APB_RESET_N);
     udelay(10);
     clear32(atc.usb2phy + USB2PHY_MISCTUNE, USB2PHY_MISCTUNE_APBCLK_GATE_OFF);
@@ -229,170 +371,24 @@ static u32 tx_top(unsigned int pma) {
     return pma ? LN1_AUSPMA_TX_TOP : LN0_AUSPMA_TX_TOP;
 }
 
-static int dp_apb_request(u32 command) {
+static int atc_dp_poll(u32 reg, u32 mask, u32 expected) {
+    return poll32(atc.core + reg, mask, expected, 10000);
+}
+
+static int atc_auspll_set_command(u32 command, int request) {
     cmask(AUSPLL_APB_CMD_OVERRIDE,
-          AUSPLL_APB_CMD_OVERRIDE_CMD | AUSPLL_APB_CMD_OVERRIDE_REQ,
+          AUSPLL_APB_CMD_OVERRIDE_REQ | AUSPLL_APB_CMD_OVERRIDE_CMD |
+          AUSPLL_APB_CMD_OVERRIDE_UNK28,
           FIELD_PREP(AUSPLL_APB_CMD_OVERRIDE_CMD, command) |
-          AUSPLL_APB_CMD_OVERRIDE_REQ | AUSPLL_APB_CMD_OVERRIDE_UNK28);
-    if (poll32(atc.core + AUSPLL_APB_CMD_OVERRIDE,
-               AUSPLL_APB_CMD_OVERRIDE_ACK, AUSPLL_APB_CMD_OVERRIDE_ACK, 10000)) {
-        printf("ATC: DP APB command %#x ACK timeout\n", command);
+          AUSPLL_APB_CMD_OVERRIDE_UNK28 |
+          (request ? AUSPLL_APB_CMD_OVERRIDE_REQ : 0));
+    if (atc_dp_poll(AUSPLL_APB_CMD_OVERRIDE, AUSPLL_APB_CMD_OVERRIDE_ACK,
+                    request ? AUSPLL_APB_CMD_OVERRIDE_ACK : 0)) {
+        printf("ATC: DP APB %s cmd=%#x timeout\n",
+                request ? "request" : "release", command);
         return -1;
     }
     return 0;
-}
-
-static int dp_apb_release(u32 command) {
-    cmask(AUSPLL_APB_CMD_OVERRIDE,
-          AUSPLL_APB_CMD_OVERRIDE_CMD | AUSPLL_APB_CMD_OVERRIDE_REQ,
-          FIELD_PREP(AUSPLL_APB_CMD_OVERRIDE_CMD, command));
-    if (!poll32(atc.core + AUSPLL_APB_CMD_OVERRIDE,
-                AUSPLL_APB_CMD_OVERRIDE_ACK, 0, 10000))
-        return 0;
-    printf("ATC: DP APB release %#x timeout\n", command);
-    return -1;
-}
-
-static void dp_prepare_lane(unsigned int pma) {
-    u32 rx = rx_top(pma), tx = tx_top(pma);
-    u32 rs = rx + 0x2000, ts = tx + 0x1000;
-
-    cset(ts + 0x1c, GENMASK(23, 22));
-    cset(ts + 0x10, BIT(10));
-    cset(ts + 0x04, BIT(29));
-    cclear(ts + 0x44, BIT(20) | BIT(22) | BIT(24) | BIT(26));
-    cclear(T8130_DP_TX_RAILS, BIT(pma) | BIT(pma + 4));
-    cset(T8130_DP_TX_RAILS, BIT(pma + 8));
-    cset(rs + 0x30, BIT(11));
-    cset(rs + 0xa8, GENMASK(23, 22));
-    cset(rs + 0xa8, BIT(18));
-    cset(rs + 0x68, BIT(6) | BIT(8));
-    cclear(rs + 0xd4, BIT(18));
-    cset(rs + 0x6c, GENMASK(10, 9));
-    cset(rx + 0x1d4, BIT(0));
-    cclear(rs + 0x6c, BIT(11));
-    cclear(ACIOPHY_CFG0, BIT(6 + pma) | BIT(10 + pma));
-    cset(ACIOPHY_CFG0, BIT(14 + pma));
-}
-
-static int dp_stop(void) {
-    if (atc.current_rate < 0) {
-        atc.current_rate = -1;
-        return 0;
-    }
-    cset(0x7000, DP_PMA_BYTECLK_RESET);
-    for (unsigned int pma = 0; pma < 2; pma++) {
-        u32 rx = rx_top(pma), rs = rx + 0x2000, ts = tx_top(pma) + 0x1000;
-        cset(ts + 0x1c, GENMASK(23, 22));
-        cclear(ts + 0x10, BIT(9));
-        cclear(ts + 0x04, BIT(28));
-        cclear(ts + 0x44, BIT(20) | BIT(22));
-        udelay(10);
-        cclear(ts + 0x44, BIT(26) | BIT(24));
-        cclear(ts + 0x44, BIT(12));
-        cset(T8130_DP_TX_RAILS, BIT(8 + pma));
-        cclear(T8130_DP_TX_RAILS, BIT(pma));
-        udelay(10);
-        cclear(T8130_DP_TX_RAILS, BIT(4 + pma));
-        cclear(rs + 0x30, BIT(10));
-        cset(rs + 0xa8, BIT(22));
-        cclear(rs + 0xa8, BIT(17));
-        cclear(rs + 0x68, BIT(5) | BIT(7));
-        cclear(rs + 0xd4, BIT(16));
-        cset(rs + 0x6c, BIT(9));
-        cclear(rx + 0x1d4, BIT(1));
-        cclear(rs + 0x6c, BIT(11));
-        cset(ACIOPHY_CFG0, BIT(14 + pma));
-        cclear(ACIOPHY_CFG0, BIT(6 + pma));
-        udelay(10);
-        cclear(ACIOPHY_CFG0, BIT(10 + pma));
-        cclear(T8130_DP_RX_CLOCK, BIT(pma) | BIT(4 + pma));
-    }
-    cclear(0x7000, DPTXPHY_PMA_LANE_RESET_N);
-    if (dp_apb_request(0) || dp_apb_release(3))
-        return -1;
-    cclear(AUSPLL_CLKOUT_MASTER, BIT(3));
-    cclear(T8130_DP_CLK_POWER, BIT(7));
-    cset(T8130_DP_CLK_POWER, BIT(4));
-    cclear(T8130_DP_CLK_POWER, BIT(5));
-    cclear(T8130_DP_CLK_POWER, BIT(6));
-    atc.current_rate = -1;
-    return 0;
-}
-
-static void dp_program_lane(unsigned int pma, bool hbr3) {
-    u32 rx = rx_top(pma), tx = tx_top(pma);
-    u32 rs = rx + 0x2000, ts = tx + 0x1000;
-
-    cset(rs + 0x64, BIT(3));
-    cset(0x7000, DPTXPHY_PMA_LANE_RESET_N);
-    cset(T8130_DP_TX_RAILS, BIT(4 + pma));
-    cset(T8130_DP_TX_RAILS, BIT(6 + pma));
-    udelay(10);
-    cset(T8130_DP_TX_RAILS, BIT(pma));
-    cset(T8130_DP_TX_RAILS, BIT(2 + pma));
-    udelay(10);
-    cmask(T8130_DP_TX_RAILS, BIT(8 + pma), BIT(10 + pma));
-
-    write32(atc.core + ts + 0x44, 0x0aafb800);
-    cset(ts + 0x44, BIT(24));
-    cset(ts + 0x44, BIT(26));
-    cset(ts + 0x44, GENMASK(9, 8));
-    cmask(ts + 0x44, GENMASK(18, 15), 0x10000);
-    cset(tx + 0xd0, BIT(20));
-    cclear(tx + 0x50, 0xc00f);
-    cset(tx + 0xd4, BIT(28));
-    cmask(tx + 0xd0, GENMASK(12, 0), BIT(0));
-    if (!hbr3) {
-        cset(ts + 0x44, BIT(20));
-        cset(ts + 0x44, BIT(22));
-    }
-    cset(ts + 0x04, BIT(25));
-    cset(ts + 0x04, GENMASK(29, 28));
-    cset(ts + 0x0c, BIT(26));
-    cmask(ts + 0x10, GENMASK(10, 8), 0x600);
-    cmask(ts + 0x1c, GENMASK(23, 22), BIT(23));
-
-    cset(rx + 0x160, BIT(0));
-    cset(rx + 0x1dc, GENMASK(16, 15));
-    cset(rs + 0xa4, BIT(1));
-    cset(rs + 0xa8, BIT(16));
-    cset(rs + 0x6c, BIT(16));
-    cmask(rs + 0xd4, GENMASK(20, 7), 0x123180);
-    cmask(rs + 0x64, GENMASK(15, 11), 0xb800);
-    cset(rs + 0xd8, BIT(2));
-    cclear(rs + 0xdc, BIT(3));
-    cmask(rs + 0xd4, GENMASK(15, 13), 0xc000);
-    cset(T8130_DP_RX_CLOCK, BIT(4 + pma));
-    cset(T8130_DP_RX_CLOCK, BIT(6 + pma));
-    udelay(10);
-    cset(T8130_DP_RX_CLOCK, BIT(pma));
-    cset(T8130_DP_RX_CLOCK, BIT(2 + pma));
-    cset(ACIOPHY_CFG0, BIT(10 + pma));
-    cset(ACIOPHY_CFG0, BIT(12 + pma));
-    udelay(10);
-    cset(ACIOPHY_CFG0, BIT(6 + pma));
-    cset(ACIOPHY_CFG0, BIT(8 + pma));
-    udelay(10);
-    cmask(ACIOPHY_CFG0, BIT(14 + pma), BIT(16 + pma));
-    cset(rs + 0x6c, BIT(11));
-    cset(rx + 0x1d4, BIT(0) | BIT(1));
-    cmask(rs + 0x6c, GENMASK(10, 9), 0x400);
-    cset(rs + 0xd4, BIT(16) | BIT(18));
-    cset(rs + 0xd8, BIT(0));
-    cclear(rs + 0xd4, BIT(18));
-    cset(rs + 0x68, GENMASK(8, 7));
-    cset(rs + 0x68, GENMASK(6, 5));
-    cset(rs + 0xd8, BIT(1));
-    cclear(rs + 0xd8, BIT(0));
-    cclear(rs + 0xd8, BIT(1));
-    cset(rs + 0xa8, GENMASK(18, 17));
-    cset(rs + 0x6c, BIT(14));
-    cclear(rx + 0x210, 0xc00f);
-    cset(rx + 0x248, BIT(28));
-    cset(rx + 0x244, BIT(0));
-    cset(rs + 0xa8, BIT(21) | BIT(23));
-    cset(rs + 0x30, GENMASK(11, 10));
 }
 
 struct dp_rate_cfg {
@@ -402,68 +398,73 @@ struct dp_rate_cfg {
     u16 pclk_div_sel;
     u8 lfclk_ctrl;
     u8 vclk_op_divn;
+    bool vclk_pre_divn;
+    bool txa_ldoclk_bypass;
+    bool txa_div2_en;
 };
 
-static const struct dp_rate_cfg dp_rate_hbr = {
-    .freqinit_count_target = 0x1c2,
-    .fbdivn_frac_den = 0x3ffe,
-    .fbdivn_frac_num = 0x1fff,
-    .pclk_div_sel = 0x9,
-    .lfclk_ctrl = 0x5,
-    .vclk_op_divn = 0x2,
-};
-static const struct dp_rate_cfg dp_rate_hbr2 = {
-    .freqinit_count_target = 0x1c2,
-    .fbdivn_frac_den = 0x3ffe,
-    .fbdivn_frac_num = 0x1fff,
-    .pclk_div_sel = 0x4,
-    .lfclk_ctrl = 0x5,
-    .vclk_op_divn = 0x0,
-};
-static const struct dp_rate_cfg dp_rate_hbr3 = {
-    .freqinit_count_target = 0x2a3,
-    .fbdivn_frac_den = 0x3ffc,
-    .fbdivn_frac_num = 0x2ffd,
-    .pclk_div_sel = 0x4,
-    .lfclk_ctrl = 0x6,
-    .vclk_op_divn = 0x0,
+static const struct dp_rate_cfg dp_rate_cfg[] = {
+    [0] = { /* RBR 1620 */
+        .freqinit_count_target = 0x21c,
+        .fbdivn_frac_den = 0x0,
+        .fbdivn_frac_num = 0x0,
+        .pclk_div_sel = 0x13,
+        .lfclk_ctrl = 0x5,
+        .vclk_op_divn = 1,
+        .vclk_pre_divn = false,
+        .txa_ldoclk_bypass = true,
+        .txa_div2_en = true,
+    },
+    [1] = { /* HBR 2700 */
+        .freqinit_count_target = 0x1c2,
+        .fbdivn_frac_den = 0x3ffe,
+        .fbdivn_frac_num = 0x1fff,
+        .pclk_div_sel = 0x9,
+        .lfclk_ctrl = 0x5,
+        .vclk_op_divn = 1,
+        .vclk_pre_divn = false,
+        .txa_ldoclk_bypass = true,
+        .txa_div2_en = false,
+    },
+    [2] = { /* HBR2 5400 */
+        .freqinit_count_target = 0x1c2,
+        .fbdivn_frac_den = 0x3ffe,
+        .fbdivn_frac_num = 0x1fff,
+        .pclk_div_sel = 0x4,
+        .lfclk_ctrl = 0x5,
+        .vclk_op_divn = 1,
+        .vclk_pre_divn = true,
+        .txa_ldoclk_bypass = true,
+        .txa_div2_en = false,
+    },
+    [3] = { /* HBR3 8100 */
+        .freqinit_count_target = 0x2a3,
+        .fbdivn_frac_den = 0x3ffc,
+        .fbdivn_frac_num = 0x2ffd,
+        .pclk_div_sel = 0x4,
+        .lfclk_ctrl = 0x6,
+        .vclk_op_divn = 1,
+        .vclk_pre_divn = true,
+        .txa_ldoclk_bypass = false,
+        .txa_div2_en = false,
+    },
 };
 
-int atc_dp_set_rate(u32 mbps) {
-    const struct dp_rate_cfg* cfg;
-    if (atc_dp_idx >= 0)
-        atc_active = &atc_states[atc_dp_idx];
-    if (!atc.initialized)
-        return -1;
-    if (!mbps)
-        return dp_stop();
-    if (mbps == 2700)
-        cfg = &dp_rate_hbr;
-    else if (mbps == 5400)
-        cfg = &dp_rate_hbr2;
-    else if (mbps == 8100)
-        cfg = &dp_rate_hbr3;
-    else
-        return -1;
-    if (atc.current_rate == (int)mbps)
-        return 0;
+static u32 rx_shm(unsigned int lane) {
+    return (lane ? LN1_AUSPMA_RX_TOP : LN0_AUSPMA_RX_TOP) + 0x2000;
+}
 
-    for (unsigned int pma = 0; pma < 2; pma++)
-        dp_prepare_lane(pma);
-    cset(0x7000, DPTXPHY_PMA_LANE_RESET_N_OV);
-    if (dp_apb_request(0) || dp_apb_release(3))
-        return -1;
-    cclear(AUSPLL_CLKOUT_MASTER, BIT(3));
-    cset(T8130_DP_CLK_POWER, BIT(6));
-    cset(T8130_DP_CLK_POWER, BIT(5));
-    cclear(T8130_DP_CLK_POWER, BIT(4));
-    cset(T8130_DP_CLK_POWER, BIT(7));
-    cclear(T8130_DP_RX_CLOCK, BIT(6) | BIT(2) | BIT(7) | BIT(3));
-    cclear(0x2234, BIT(0));
-    cmask(0x7000, DPRX_PCLK_SELECT | DPTX_PCLK1_SELECT | DPTX_PCLK2_SELECT,
-          FIELD_PREP(DPRX_PCLK_SELECT, 1) |
+static u32 tx_shm(unsigned int lane) {
+    return (lane ? LN1_AUSPMA_TX_TOP : LN0_AUSPMA_TX_TOP) + 0x1000;
+}
+
+static int atc_dp_start_pll(const struct dp_rate_cfg* cfg) {
+    cclear(AUSPLL_FREQ_CFG_T8122, AUSPLL_FREQ_REFCLK);
+    cmask(ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0,
+          DPTX_PCLK1_SELECT | DPTX_PCLK2_SELECT | DPRX_PCLK_SELECT,
           FIELD_PREP(DPTX_PCLK1_SELECT, 1) |
-          FIELD_PREP(DPTX_PCLK2_SELECT, 1));
+          FIELD_PREP(DPTX_PCLK2_SELECT, 1) |
+          FIELD_PREP(DPRX_PCLK_SELECT, 1));
     write32(atc.core + AUSPLL_FREQ_DESC_A,
             FIELD_PREP(AUSPLL_FD_FREQ_COUNT_TARGET, cfg->freqinit_count_target) |
             FIELD_PREP(AUSPLL_FD_KI_MAN, 8) | FIELD_PREP(AUSPLL_FD_KI_EXP, 3) |
@@ -475,26 +476,303 @@ int atc_dp_set_rate(u32 mbps) {
             FIELD_PREP(AUSPLL_FD_PCLK_DIV_SEL, cfg->pclk_div_sel) |
             FIELD_PREP(AUSPLL_FD_LFSDM_DIV, 1) |
             FIELD_PREP(AUSPLL_FD_LFCLK_CTRL, cfg->lfclk_ctrl) |
-            FIELD_PREP(AUSPLL_FD_VCLK_OP_DIVN, cfg->vclk_op_divn | 1) |
-            AUSPLL_FD_VCLK_PRE_DIVN);
+            FIELD_PREP(AUSPLL_FD_VCLK_OP_DIVN, cfg->vclk_op_divn) |
+            (cfg->vclk_pre_divn ? AUSPLL_FD_VCLK_PRE_DIVN : 0));
     cmask(AUSPLL_CLKOUT_DIV, AUSPLL_CLKOUT_PLLA_REFBUFCLK_DI,
           FIELD_PREP(AUSPLL_CLKOUT_PLLA_REFBUFCLK_DI, 7));
-    cset(T8130_DP_BGR, BIT(0));
+    cset(AUSPLL_BGR_T8122, BIT(0));
     cset(AUSPLL_CLKOUT_MASTER, BIT(3));
-    if (dp_apb_request(0))
+    if (atc_auspll_set_command(0, 1))
         return -1;
-    if (poll32(atc.core + T8130_DP_PLL_LOCK, BIT(3), BIT(3), 10000)) {
+    if (atc_dp_poll(ACIOPHY_DP_PCLK_STAT_T8122, BIT(3), BIT(3))) {
         printf("ATC: T8130 DP PLL did not lock\n");
-        dp_apb_release(3);
         return -1;
     }
-    if (dp_apb_release(0x2800))
+    return atc_auspll_set_command(0x2800, 0);
+}
+
+static void atc_dp_power_on_tx_lane(unsigned int lane) {
+    cset(ACIOPHY_SLEEP_CTRL_T8122, ACIOPHY_TX_SLEEP_SMALL(lane));
+    cset(ACIOPHY_SLEEP_CTRL_T8122, ACIOPHY_TX_SLEEP_SMALL_OV(lane));
+    udelay(1);
+    cset(ACIOPHY_SLEEP_CTRL_T8122, ACIOPHY_TX_SLEEP_BIG(lane));
+    cset(ACIOPHY_SLEEP_CTRL_T8122, ACIOPHY_TX_SLEEP_BIG_OV(lane));
+    udelay(1);
+    cclear(ACIOPHY_SLEEP_CTRL_T8122, ACIOPHY_TX_CLAMP(lane));
+    cset(ACIOPHY_SLEEP_CTRL_T8122, ACIOPHY_TX_CLAMP_OV(lane));
+    udelay(1);
+}
+
+static void atc_dp_power_on_rxtx_lane(unsigned int lane) {
+    cset(ACIOPHY_CFG1, ACIOPHY_RXTX_SLEEP_SMALL(lane));
+    cset(ACIOPHY_CFG1, ACIOPHY_RXTX_SLEEP_SMALL_OV(lane));
+    udelay(1);
+    cset(ACIOPHY_CFG1, ACIOPHY_RXTX_SLEEP_BIG(lane));
+    cset(ACIOPHY_CFG1, ACIOPHY_RXTX_SLEEP_BIG_OV(lane));
+    udelay(1);
+    cset(ACIOPHY_CFG0, ACIOPHY_RX_SLEEP_SMALL(lane));
+    cset(ACIOPHY_CFG0, ACIOPHY_RX_SLEEP_SMALL_OV(lane));
+    udelay(1);
+    cset(ACIOPHY_CFG0, ACIOPHY_RX_SLEEP_BIG(lane));
+    cset(ACIOPHY_CFG0, ACIOPHY_RX_SLEEP_BIG_OV(lane));
+    udelay(1);
+    cclear(ACIOPHY_CFG0, ACIOPHY_RX_CLAMP(lane));
+    cset(ACIOPHY_CFG0, ACIOPHY_RX_CLAMP_OV(lane));
+    udelay(1);
+}
+
+static void atc_dp_configure_tx_lane(unsigned int lane, const struct dp_rate_cfg* cfg) {
+    u32 shm = tx_shm(lane), top = tx_top(lane);
+
+    atc_dp_power_on_tx_lane(lane);
+    write32(atc.core + shm + LN_AUSPMA_TX_SHM_LDOCLK1, 0x0aafb800);
+    udelay(1);
+    cset(shm + LN_AUSPMA_TX_SHM_LDOCLK1, LN_LDOCLK1_EN_SMALL);
+    udelay(1);
+    cset(shm + LN_AUSPMA_TX_SHM_LDOCLK1, LN_LDOCLK1_EN_BIG);
+    udelay(1);
+    cmask(shm + LN_AUSPMA_TX_SHM_LDOCLK1, LN_LDOCLK1_VREG_ADJ,
+          FIELD_PREP(LN_LDOCLK1_VREG_ADJ, 12));
+    udelay(1);
+    cclear(shm + LN_AUSPMA_TX_SHM_LDOCLK1, LN_LDOCLK1_VREF_FILTER_BOOST);
+    udelay(1);
+    cset(top + LN_AUSPMA_TX_TOP_EQ17, LN_EQ_AUTO_CTRL_DP);
+    cclear(top + LN_AUSPMA_TX_TOP_EQ1, LN_EQ_SWING | LN_EQ_SWING_LSB);
+    cset(top + LN_AUSPMA_TX_TOP_EQ18, LN_EQ_SWING_OV);
+    cmask(top + LN_AUSPMA_TX_TOP_EQ17, LN_EQ_DEEMPH_FIELDS, 1);
+    if (cfg->txa_ldoclk_bypass) {
+        cset(shm + LN_AUSPMA_TX_SHM_LDOCLK1, LN_LDOCLK1_BYPASS_SMALL);
+        udelay(1);
+        cset(shm + LN_AUSPMA_TX_SHM_LDOCLK1, LN_LDOCLK1_BYPASS_BIG);
+        udelay(1);
+    }
+    cmask(shm + LN_AUSPMA_TX_SHM_MAIN2,
+          LN_MAIN2_BYTECLK_SYNC_SEL | LN_MAIN2_BYTECLK_SYNC_SEL_OV,
+          LN_MAIN2_BYTECLK_SYNC_SEL_OV);
+    cset(shm + LN_AUSPMA_TX_SHM_MAIN2,
+         LN_MAIN2_BYTECLK_SYNC_EN | LN_MAIN2_BYTECLK_SYNC_EN_OV);
+    cmask(shm + LN_AUSPMA_TX_SHM_MAIN4,
+          LN_MAIN4_DIV2_4_EN | LN_MAIN4_DIV2_4_EN_OV,
+          FIELD_PREP(LN_MAIN4_DIV2_4_EN, cfg->txa_div2_en) |
+          LN_MAIN4_DIV2_4_EN_OV);
+    cset(shm + LN_AUSPMA_TX_SHM_MAIN5, LN_MAIN5_CLK_EN | LN_MAIN5_CLK_EN_OV);
+    cmask(shm + LN_AUSPMA_TX_SHM_CLKMON1,
+          LN_CLKMON1_HIZ | LN_CLKMON1_HIZ_OV, LN_CLKMON1_HIZ_OV);
+}
+
+static void atc_dp_configure_rxtx_lane(unsigned int lane, const struct dp_rate_cfg* cfg) {
+    u32 shm = rx_shm(lane), top = rx_top(lane);
+
+    cset(top + LN_AUSPMA_RX_TOP_TXMODE, BIT(0));
+    cset(top + LN_AUSPMA_RX_TOP_DCO1, LN_DCO1_LPBKIN_RECOVERED_DATA);
+    cmask(shm + LN_AUSPMA_RX_SHM_SAVOS161,
+          LN_SAVOS161_RXTERM_EN | LN_SAVOS161_RXTERM_EN_OV,
+          LN_SAVOS161_RXTERM_EN_OV);
+    cmask(shm + LN_AUSPMA_RX_SHM_TERM191,
+          LN_TERM191_TX_TEST_EN | LN_TERM191_TX_TEST_EN_OV,
+          LN_TERM191_TX_TEST_EN_OV);
+    cmask(shm + LN_AUSPMA_RX_SHM_DFE121,
+          LN_DFE121_TX_PBIAS_EN | LN_DFE121_TX_PBIAS_EN_OV,
+          LN_DFE121_TX_PBIAS_EN_OV);
+    cmask(shm + LN_AUSPMA_RX_SHM_VREF221, LN_VREF221_INIT_FIELDS, 0x121180);
+    cmask(shm + LN_AUSPMA_RX_SHM_DFE101, LN_DFE101_DTVREG_ADJUST_FIELDS, 0xb800);
+    cmask(shm + LN_AUSPMA_RX_SHM_VREF231,
+          LN_VREF231_BOOST_CTRL | LN_VREF231_BOOST_CTRL_OV,
+          LN_VREF231_BOOST_CTRL_OV);
+    cclear(shm + LN_AUSPMA_RX_SHM_VREG1, LN_VREG1_DTVREG_POWER_MODE);
+    cmask(shm + LN_AUSPMA_RX_SHM_VREF221, LN_VREF221_BIAS_FIELDS, 0xc000);
+    udelay(1);
+    atc_dp_power_on_rxtx_lane(lane);
+    cset(shm + LN_AUSPMA_RX_SHM_DFE121, LN_DFE121_TX_BYTECLK_SYNC_EN);
+    cmask(top + LN_AUSPMA_RX_TOP_AFE1,
+          LN_AFE1_DIV20_RESET_N | LN_AFE1_DIV20_RESET_N_OV,
+          LN_AFE1_DIV20_RESET_N_OV);
+    udelay(1);
+    cset(top + LN_AUSPMA_RX_TOP_AFE1, LN_AFE1_DIV20_RESET_N);
+    cmask(shm + LN_AUSPMA_RX_SHM_DFE121,
+          LN_DFE121_TX_BYTECLK_SYNC_CLR | LN_DFE121_TX_BYTECLK_SYNC_CLR_OV,
+          LN_DFE121_TX_BYTECLK_SYNC_CLR_OV);
+    udelay(1);
+    cmask(shm + LN_AUSPMA_RX_SHM_VREF221,
+          LN_VREF221_EN | LN_VREF221_FILTER_ADJUST,
+          LN_VREF221_EN | FIELD_PREP(LN_VREF221_FILTER_ADJUST, 1));
+    cmask(shm + LN_AUSPMA_RX_SHM_VREF231, LN_VREF231_BOOST_CTRL,
+          FIELD_PREP(LN_VREF231_BOOST_CTRL, 1));
+    udelay(1);
+    cclear(shm + LN_AUSPMA_RX_SHM_VREF221, LN_VREF221_FILTER_ADJUST);
+    udelay(1);
+    cset(shm + LN_AUSPMA_RX_SHM_DFE111,
+         LN_DFE111_DTVREG_SMALL_EN | LN_DFE111_DTVREG_SMALL_EN_OV);
+    udelay(1);
+    cset(shm + LN_AUSPMA_RX_SHM_DFE111,
+         LN_DFE111_DTVREG_BIG_EN | LN_DFE111_DTVREG_BIG_EN_OV);
+    udelay(1);
+    cmask(shm + LN_AUSPMA_RX_SHM_VREF231, LN_VREF231_BOOST_CTRL,
+          FIELD_PREP(LN_VREF231_BOOST_CTRL, 3));
+    udelay(1);
+    cmask(shm + LN_AUSPMA_RX_SHM_VREF231, LN_VREF231_BOOST_CTRL,
+          FIELD_PREP(LN_VREF231_BOOST_CTRL, 2));
+    udelay(1);
+    cclear(shm + LN_AUSPMA_RX_SHM_VREF231, LN_VREF231_BOOST_CTRL);
+    udelay(1);
+    cset(shm + LN_AUSPMA_RX_SHM_TERM191, LN_TERM191_TX_EN | LN_TERM191_TX_EN_OV);
+    udelay(1);
+    cmask(shm + LN_AUSPMA_RX_SHM_DFE121,
+          LN_DFE121_TX_HRCLK_SEL | LN_DFE121_TX_HRCLK_SEL_OV,
+          LN_DFE121_TX_HRCLK_SEL_OV);
+    cclear(top + LN_AUSPMA_RX_TOP_EQ1, LN_EQ_SWING | LN_EQ_SWING_LSB);
+    cset(top + LN_AUSPMA_RX_TOP_EQ18, LN_EQ_SWING_OV);
+    cmask(top + LN_AUSPMA_RX_TOP_EQ17, LN_EQ_DEEMPH_FIELDS, 0x1f81);
+    cmask(shm + LN_AUSPMA_RX_SHM_TERM191,
+          LN_TERM191_TX_DIV2_EN | LN_TERM191_TX_DIV2_EN_OV,
+          FIELD_PREP(LN_TERM191_TX_DIV2_EN, cfg->txa_div2_en) |
+          LN_TERM191_TX_DIV2_EN_OV);
+    cmask(shm + LN_AUSPMA_RX_SHM_TERM191,
+          LN_TERM191_TX_DIV2_RST | LN_TERM191_TX_DIV2_RST_OV,
+          LN_TERM191_TX_DIV2_RST_OV);
+    udelay(1);
+    cset(shm + LN_AUSPMA_RX_SHM_CTLE2,
+         LN_CTLE2_TX_CLK_EN | LN_CTLE2_TX_CLK_EN_OV);
+    udelay(1);
+}
+
+static void atc_dp_stop_lane(unsigned int lane) {
+    u32 tx = tx_shm(lane), rx = rx_shm(lane), top = rx_top(lane);
+
+    cset(tx + LN_AUSPMA_TX_SHM_CLKMON1,
+         LN_CLKMON1_HIZ | LN_CLKMON1_HIZ_OV);
+    cmask(tx + LN_AUSPMA_TX_SHM_MAIN5,
+          LN_MAIN5_CLK_EN | LN_MAIN5_CLK_EN_OV, LN_MAIN5_CLK_EN_OV);
+    cmask(tx + LN_AUSPMA_TX_SHM_MAIN2,
+          LN_MAIN2_BYTECLK_SYNC_EN | LN_MAIN2_BYTECLK_SYNC_EN_OV,
+          LN_MAIN2_BYTECLK_SYNC_EN_OV);
+    udelay(1);
+    cclear(tx + LN_AUSPMA_TX_SHM_LDOCLK1, LN_LDOCLK1_BYPASS_SMALL);
+    udelay(1);
+    cclear(tx + LN_AUSPMA_TX_SHM_LDOCLK1, LN_LDOCLK1_BYPASS_BIG);
+    udelay(1);
+    cclear(tx + LN_AUSPMA_TX_SHM_LDOCLK1, LN_LDOCLK1_EN_BIG);
+    udelay(1);
+    cclear(tx + LN_AUSPMA_TX_SHM_LDOCLK1, LN_LDOCLK1_EN_SMALL);
+    udelay(1);
+    cclear(tx + LN_AUSPMA_TX_SHM_LDOCLK1, LN_LDOCLK1_VREF_EN);
+    cset(ACIOPHY_SLEEP_CTRL_T8122, ACIOPHY_TX_CLAMP(lane));
+    udelay(1);
+    cclear(ACIOPHY_SLEEP_CTRL_T8122, ACIOPHY_TX_SLEEP_BIG(lane));
+    udelay(1);
+    cclear(ACIOPHY_SLEEP_CTRL_T8122, ACIOPHY_TX_SLEEP_SMALL(lane));
+    udelay(1);
+
+    cmask(rx + LN_AUSPMA_RX_SHM_CTLE2,
+          LN_CTLE2_TX_CLK_EN | LN_CTLE2_TX_CLK_EN_OV, LN_CTLE2_TX_CLK_EN_OV);
+    udelay(1);
+    cset(rx + LN_AUSPMA_RX_SHM_TERM191,
+         LN_TERM191_TX_DIV2_RST | LN_TERM191_TX_DIV2_RST_OV);
+    udelay(1);
+    cmask(rx + LN_AUSPMA_RX_SHM_TERM191,
+          LN_TERM191_TX_EN | LN_TERM191_TX_EN_OV, LN_TERM191_TX_EN_OV);
+    cmask(rx + LN_AUSPMA_RX_SHM_DFE111,
+          LN_DFE111_DTVREG_BIG_EN | LN_DFE111_DTVREG_BIG_EN_OV,
+          LN_DFE111_DTVREG_BIG_EN_OV);
+    udelay(1);
+    cmask(rx + LN_AUSPMA_RX_SHM_DFE111,
+          LN_DFE111_DTVREG_SMALL_EN | LN_DFE111_DTVREG_SMALL_EN_OV,
+          LN_DFE111_DTVREG_SMALL_EN_OV);
+    udelay(1);
+    cclear(rx + LN_AUSPMA_RX_SHM_VREF221, LN_VREF221_EN);
+    udelay(1);
+    cset(rx + LN_AUSPMA_RX_SHM_DFE121,
+         LN_DFE121_TX_BYTECLK_SYNC_CLR | LN_DFE121_TX_BYTECLK_SYNC_CLR_OV);
+    cmask(top + LN_AUSPMA_RX_TOP_AFE1,
+          LN_AFE1_DIV20_RESET_N | LN_AFE1_DIV20_RESET_N_OV,
+          LN_AFE1_DIV20_RESET_N_OV);
+    cclear(rx + LN_AUSPMA_RX_SHM_DFE121, LN_DFE121_TX_BYTECLK_SYNC_EN);
+    cset(ACIOPHY_CFG0, ACIOPHY_RX_CLAMP(lane));
+    udelay(1);
+    cclear(ACIOPHY_CFG0, ACIOPHY_RX_SLEEP_BIG(lane));
+    udelay(1);
+    cclear(ACIOPHY_CFG0, ACIOPHY_RX_SLEEP_SMALL(lane));
+    udelay(1);
+    cclear(ACIOPHY_CFG1, ACIOPHY_RXTX_SLEEP_BIG(lane));
+    udelay(1);
+    cclear(ACIOPHY_CFG1, ACIOPHY_RXTX_SLEEP_SMALL(lane));
+    udelay(1);
+}
+
+static int atc_dp_start_link(const struct dp_rate_cfg* cfg) {
+    unsigned int pmas = 3;
+
+    if (atc_dp_start_pll(cfg))
         return -1;
-    for (unsigned int pma = 0; pma < 2; pma++)
-        dp_program_lane(pma, mbps == 8100);
-    cclear(0x7000, DP_PMA_BYTECLK_RESET | DP_MAC_DIV20_CLK_SEL);
+    for (unsigned int lane = 0; lane < 2; lane++) {
+        if (pmas & BIT(lane))
+            cmask(rx_shm(lane) + LN_AUSPMA_RX_SHM_DFE101,
+                  LN_DFE101_DFEH1FB_EN | LN_DFE101_DFEH1FB_EN_OV,
+                  LN_DFE101_DFEH1FB_EN_OV);
+    }
+    cset(ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0,
+         DPTXPHY_PMA_LANE_RESET_N | DPTXPHY_PMA_LANE_RESET_N_OV);
+    udelay(1);
+    for (unsigned int lane = 0; lane < 2; lane++) {
+        if (!(pmas & BIT(lane)))
+            continue;
+        atc_dp_configure_tx_lane(lane, cfg);
+        atc_dp_configure_rxtx_lane(lane, cfg);
+    }
+    cclear(ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DP_PMA_BYTECLK_RESET);
+    return 0;
+}
+
+static int atc_dp_stop_link(void) {
+    if (atc.current_rate == -1)
+        return 0;
+    atc.current_rate = -2;
+    cset(ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DP_PMA_BYTECLK_RESET);
+    for (unsigned int lane = 0; lane < 2; lane++)
+        atc_dp_stop_lane(lane);
+    cmask(ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0,
+          DPTXPHY_PMA_LANE_RESET_N | DPTXPHY_PMA_LANE_RESET_N_OV,
+          DPTXPHY_PMA_LANE_RESET_N_OV);
+    if (atc_auspll_set_command(0, 1))
+        return -1;
+    if (atc_auspll_set_command(3, 0))
+        return -1;
+    if (atc_dp_poll(ACIOPHY_DP_PCLK_STAT_T8122, BIT(3), 0))
+        return -1;
+    cclear(AUSPLL_CLKOUT_MASTER, BIT(3));
+    atc.current_rate = -1;
+    return 0;
+}
+
+int atc_dp_set_rate(u32 mbps) {
+    int lr;
+    if (atc_dp_idx >= 0)
+        atc_active = &atc_states[atc_dp_idx];
+    if (!atc.initialized)
+        return -1;
+    if (!mbps)
+        return atc_dp_stop_link();
+    if (mbps == 1620)
+        lr = 0;
+    else if (mbps == 2700)
+        lr = 1;
+    else if (mbps == 5400)
+        lr = 2;
+    else if (mbps == 8100)
+        lr = 3;
+    else
+        return -1;
+    if (atc.current_rate == (int)mbps)
+        return 0;
+    if (atc_dp_stop_link())
+        return -1;
+    atc.current_rate = -2;
+    if (atc_dp_start_link(&dp_rate_cfg[lr])) {
+        atc_dp_stop_link();
+        return -1;
+    }
     atc.current_rate = (int)mbps;
-    printf("ATC: T8130 DP PLL locked at %u Mb/s\n", mbps);
+    printf("ATC: T8130 DP PLL locked at %u Mb/s\n", (unsigned)mbps);
     return 0;
 }
 
@@ -539,46 +817,33 @@ int atc_dp_init_idx(int atc_idx) {
     }
     cclear(ATCPHY_POWER_CTRL, ATCPHY_POWER_CLAMP_EN);
     cset(ATCPHY_POWER_CTRL, ATCPHY_POWER_APB_RESET_N);
-    cset(ATCPHY_MISC, ATCPHY_MISC_T8130_UNK3);
 
     apply_tunables(atc.axi2af, atc_tun_axi2af, atc_tun_axi2af_count);
     apply_tunables(atc.core, atc_tun_common_b, atc_tun_common_b_count);
 
-    cset(ATCPHY_POWER_CTRL, ATCPHY_POWER_PHY_RESET_N);
-    udelay(100);
-    /* T8132 DP common start/RCAL (Linux atcphy_t8132_common_start). */
     cset(ACIOPHY_CFG0, ACIOPHY_CFG0_COMMON_SMALL);
+    udelay(10);
     cset(ACIOPHY_CFG0, ACIOPHY_CFG0_COMMON_SMALL_OV);
-    udelay(1);
+    udelay(10);
     cset(ACIOPHY_CFG0, ACIOPHY_CFG0_COMMON_BIG);
+    udelay(10);
     cset(ACIOPHY_CFG0, ACIOPHY_CFG0_COMMON_BIG_OV);
-    udelay(1);
+    udelay(10);
     cclear(ACIOPHY_CFG0, ACIOPHY_CFG0_COMMON_CLAMP);
+    udelay(10);
     cset(ACIOPHY_CFG0, ACIOPHY_CFG0_COMMON_CLAMP_OV);
-    udelay(1);
+    udelay(10);
     cset(AUS_COMMON_SHIM_BLK_BIAS, AUS_COMMON_SHIM_BGBIAS_OV);
-    udelay(15);
-    if (poll32(atc.core + AUS_COMMON_DIG_RCAL1, AUS_COMMON_DIG_RCAL1_DONE,
-               AUS_COMMON_DIG_RCAL1_DONE, 100000)) {
-        printf("ATC%u: DP RCAL timeout\n", (unsigned)atc_idx);
-        return -1;
-    }
-    /* T8122-generation DP AUX (Linux atc-t8122-dp.h atc_t8122_dp_aux_on). */
-    mask32(atc.core + 0x16400, 0, BIT(0) | BIT(1)); /* sleep small + ov */
+    udelay(10);
+    /* T8122-generation DP AUX (Linux atc-t8122.c). */
+    cset(AUX_SHM_PWR, AUX_SLEEP_SML_OV | AUX_SLEEP_SML);
     udelay(1);
-    mask32(atc.core + 0x16400, 0, BIT(2) | BIT(3)); /* sleep big + ov */
+    cset(AUX_SHM_PWR, AUX_SLEEP_BIG_OV | AUX_SLEEP_BIG);
     udelay(1);
-    mask32(atc.core + 0x16400, BIT(8) | BIT(9), BIT(8)); /* clamp_ov only */
+    cmask(AUX_SHM_PWR, AUX_CLAMP_OV | AUX_CLAMP, AUX_CLAMP_OV);
     udelay(1);
-    mask32(atc.core + 0x16000, BIT(0), 0); /* AUX_PWRDN=0 */
+    cclear(AUX_TOP_CTRL, AUX_TOP_PWRDN);
     udelay(1);
-    if ((read32(atc.core + 0x16400) & 0x30f) != 0x10f ||
-        (read32(atc.core + 0x16000) & 1)) {
-        printf("ATC%u: DP AUX power-up failed pwr=%08x ctrl=%08x\n",
-                (unsigned)atc_idx, read32(atc.core + 0x16400),
-                read32(atc.core + 0x16000));
-        return -1;
-    }
     cmask(ACIOPHY_LANE_MODE_T8122,
           ACIOPHY_LANE_MODE_RX0 | ACIOPHY_LANE_MODE_TX0 |
           ACIOPHY_LANE_MODE_RX1 | ACIOPHY_LANE_MODE_TX1,
@@ -604,6 +869,8 @@ int atc_dp_init_idx(int atc_idx) {
                          ACIOPHY_CROSSBAR_DP_SINGLE_PMA_UNK100));
         cset(ACIOPHY_CROSSBAR_T8122, ACIOPHY_CROSSBAR_DP_BOTH_PMA);
     }
+    cset(ATCPHY_POWER_CTRL, ATCPHY_POWER_PHY_RESET_N);
+    atc.current_rate = -1;
     atc.mode = 0;
     atc.initialized = 1;
     printf("ATC%u: T8130 DP PHY initialized\n", (unsigned)atc_idx);

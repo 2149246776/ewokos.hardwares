@@ -210,9 +210,14 @@ int pmgr_reset(int die, const char* name) {
     if (!base || !name)
         return -1;
     const struct pmgr_domain* target = NULL;
-    if (strstr(name, "DISPEXT"))
+    if (strstr(name, "DISPEXT1"))
+        target = &dcpext1_domains[2];
+    else if (strstr(name, "DISPEXT"))
         target = &dcpext0_domains[2];
-    else if (strstr(name, "DISP0") || strstr(name, "CPU"))
+    else if (strstr(name, "DISP0") || strstr(name, "DISP_CPU") ||
+             strstr(name, "disp_cpu"))
+        target = &dcp_domains[2];
+    else if (strstr(name, "CPU"))
         target = &dcp_domains[2];
     if (!target) {
         printf("pmgr: reset unknown device %s\n", name);

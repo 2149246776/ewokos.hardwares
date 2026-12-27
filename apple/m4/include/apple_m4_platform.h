@@ -165,6 +165,7 @@ typedef struct {
 
 #define APPLE_M4_FB_GEOM_MAGIC     0x4D344642u /* "M4FB" */
 #define APPLE_M4_FB_FMT_W30R       0x30u       /* DCP FMT_w30r (RGB30) */
+#define APPLE_M4_FB_FMT_BGRA       0x20u       /* DCP FMT_BGRA (raw ARGB8888) */
 #define APPLE_M4_SMP_SCRATCH_MAGIC 0x534d5031u /* "SMP1" */
 
 typedef struct {

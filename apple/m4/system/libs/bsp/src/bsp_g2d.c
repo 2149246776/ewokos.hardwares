@@ -497,7 +497,7 @@ int32_t bsp_g2d_blt_phy(uint32_t* argb_src, ewokos_addr_t src_phy,
 		.w = (uint32_t)dw, .h = (uint32_t)dh,
 		.alpha = 0xffu
 	};
-	rc = agx_dispatch(AGX_SHADER_COPY_W30R, &p, sizeof(p),
+	rc = agx_dispatch(AGX_SHADER_COPY, &p, sizeof(p),
 			(uint32_t)dw, (uint32_t)dh, 1);
 	pthread_mutex_unlock(&g_g2d_lock);
 	return g2d_result(rc);
@@ -557,7 +557,7 @@ int32_t bsp_g2d_rotate_phy(uint32_t* argb_src, ewokos_addr_t src_phy,
 	p.degree = degree;
 	p.cos_fp = g2d_cos_fp(degree);
 	p.sin_fp = g2d_sin_fp(degree);
-	p.w30r = 1u;
+	p.w30r = 0u;
 	rc = agx_dispatch(AGX_SHADER_ROTATE, &p, sizeof(p),
 			(uint32_t)rw, (uint32_t)rh, 1);
 	pthread_mutex_unlock(&g_g2d_lock);

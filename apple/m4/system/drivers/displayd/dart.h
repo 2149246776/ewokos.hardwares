@@ -41,6 +41,7 @@ int dart_walk_fdt_mappings(void *dt, u32 phandle, u32 sid, dart_walk_cb cb, void
 void dart_shutdown(dart_dev_t *dart);
 void dart_release_handle(dart_dev_t *dart);
 u64 dart_vm_base(dart_dev_t *dart);
+u64 dart_dva_base(dart_dev_t *dart);
 int dart_add_stream(dart_dev_t *dart, u32 sid);
 
 #endif
