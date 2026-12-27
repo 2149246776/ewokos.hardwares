@@ -50,6 +50,7 @@ SYSTEM_FILES = \
 	$(SYSTEM_ROOT)/bin/login $(SYSTEM_ROOT)/bin/session \
 	$(SYSTEM_ROOT)/bin/bgrun $(SYSTEM_ROOT)/bin/sleep \
 	$(SYSTEM_ROOT)/bin/wdping \
+	$(SYSTEM_ROOT)/bin/m4bootarm \
 	$(SYSTEM_ROOT)/bin/m4avtest $(SYSTEM_ROOT)/bin/mp3player \
 	$(SYSTEM_ROOT)/bin/oggplayer \
 	$(SYSTEM_ROOT)/bin/cat $(SYSTEM_ROOT)/bin/ls $(SYSTEM_ROOT)/bin/ps \
@@ -89,7 +90,9 @@ SYSTEM_FILES += \
 	$(SYSTEM_ROOT)/sbin/x/xmouse $(SYSTEM_ROOT)/sbin/x/xim_none \
 	$(SYSTEM_ROOT)/sbin/x/xwm/misa \
 	$(SYSTEM_ROOT)/usr/system/fonts/system.ttf \
-	$(SYSTEM_ROOT)/usr/x/xwm/misa/theme.json
+	$(SYSTEM_ROOT)/usr/x/xwm/misa/theme.json \
+	$(SYSTEM_ROOT)/apps/opengl/ocean/ocean \
+	$(SYSTEM_ROOT)/apps/opengl/teapot/teapot
 endif
 
 .PHONY: all loader bundle kernel initramfs qemu qemu-run qemu-test qemu-usb-run qemu-usb-test qemu-usb-hub-test qemu-grub-fallback qemu-guard-test qemu-net-run qemu-net-test clean FORCE
@@ -143,6 +146,7 @@ $(INITRAMFS_IMAGE): FORCE
 		"$(SYSTEM_ROOT)/bin/login" "$(SYSTEM_ROOT)/bin/session" \
 		"$(SYSTEM_ROOT)/bin/bgrun" "$(SYSTEM_ROOT)/bin/sleep" \
 		"$(SYSTEM_ROOT)/bin/wdping" \
+		"$(SYSTEM_ROOT)/bin/m4bootarm" \
 		"$(SYSTEM_ROOT)/bin/m4anetest" \
 		"$(SYSTEM_ROOT)/bin/m4avtest" "$(SYSTEM_ROOT)/bin/wavplayer" \
 		"$(SYSTEM_ROOT)/bin/mp3player" "$(SYSTEM_ROOT)/bin/oggplayer" \
@@ -201,12 +205,14 @@ ifeq ($(UI_PROFILE),1)
 		"$(RAMFS_STAGING)/etc/x/"
 	@mkdir -p "$(RAMFS_STAGING)/home/root"
 	@touch "$(RAMFS_STAGING)/home/root/pgl_direct"
-	@mkdir -p "$(RAMFS_STAGING)/apps/utils"
+	@mkdir -p "$(RAMFS_STAGING)/apps/utils" "$(RAMFS_STAGING)/apps/opengl/ocean" "$(RAMFS_STAGING)/apps/opengl/teapot"
 	@cp -Rp "$(SYSTEM_ROOT)/apps/VideoPlayer/." "$(RAMFS_STAGING)/apps/VideoPlayer/"
 	@cp -Rp "$(SYSTEM_ROOT)/apps/xterm/." "$(RAMFS_STAGING)/apps/xterm/"
 	@cp -Rp "$(SYSTEM_ROOT)/apps/xapps/." "$(RAMFS_STAGING)/apps/xapps/"
 	@cp -Rp "$(SYSTEM_ROOT)/apps/xfinder/." "$(RAMFS_STAGING)/apps/xfinder/"
 	@cp -Rp "$(SYSTEM_ROOT)/apps/setup/." "$(RAMFS_STAGING)/apps/setup/"
+	@cp -Rp "$(SYSTEM_ROOT)/apps/opengl/ocean/." "$(RAMFS_STAGING)/apps/opengl/ocean/"
+	@cp -Rp "$(SYSTEM_ROOT)/apps/opengl/teapot/." "$(RAMFS_STAGING)/apps/opengl/teapot/"
 	@cp -Rp "$(SYSTEM_ROOT)/apps/utils/xcores/." "$(RAMFS_STAGING)/apps/utils/xcores/"
 endif
 	@mkdir -p "$(RAMFS_STAGING)/data/media"

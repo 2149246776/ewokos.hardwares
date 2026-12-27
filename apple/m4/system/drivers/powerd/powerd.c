@@ -366,13 +366,16 @@ static int power_loop_step(vdevice_t* dev, void* p) {
         proc_block_timeout(0, 1000000);
         return 0;
     }
-    if (kept_s < POWER_WDT_KEEPALIVE_S) {
+    int boot_default = access("/tmp/boot_default", F_OK) == 0;
+    if (kept_s < POWER_WDT_KEEPALIVE_S || boot_default) {
         if (access("/tmp/display_ok", F_OK) == 0) {
             power_wdt_guard_ping();
-            kept_s++;
-            if (kept_s == POWER_WDT_KEEPALIVE_S)
-                slog("powerd: WD1 keepalive limit %ds reached, auto-reset re-armed\n",
-                        POWER_WDT_KEEPALIVE_S);
+            if (!boot_default) {
+                kept_s++;
+                if (kept_s == POWER_WDT_KEEPALIVE_S)
+                    slog("powerd: WD1 keepalive limit %ds reached, auto-reset re-armed\n",
+                            POWER_WDT_KEEPALIVE_S);
+            }
         }
     }
     /* Remote keepalive token: each consumed token buys one WD1 ping.  The

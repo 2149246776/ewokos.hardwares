@@ -138,6 +138,12 @@ struct crashlog_entry {
     u8 payload[];
 };
 
+static int g_syslog_printing = 1;
+
+void rtkit_set_syslog_printing(int enable) {
+    g_syslog_printing = !!enable;
+}
+
 rtkit_dev_t *rtkit_init(const char *name, asc_dev_t *asc, dart_dev_t *dart,
                         iova_domain_t *dart_iovad, sart_dev_t *sart, bool sram)
 {
@@ -530,10 +536,12 @@ int rtkit_recv(rtkit_dev_t *rtk, struct rtkit_message *msg)
                                 ctx[24] = 0;
                                 memcpy(body, ent + 32, msg_size);
                                 body[msg_size] = 0;
-                                rtkit_printf("syslog: [%s]%s", ctx, body);
-                                size_t bl = strlen(body);
-                                if (!bl || body[bl - 1] != '\n')
-                                    printf("\n");
+                                if (g_syslog_printing) {
+                                    rtkit_printf("syslog: [%s]%s", ctx, body);
+                                    size_t bl = strlen(body);
+                                    if (!bl || body[bl - 1] != '\n')
+                                        printf("\n");
+                                }
                             }
                         }
                     }
@@ -654,7 +662,7 @@ bool rtkit_boot(rtkit_dev_t *rtk)
         return false;
     }
 
-    if (!rtkit_recv_timeout(rtk, &msg, USEC_PER_SEC)) {
+    if (!rtkit_recv_timeout(rtk, &msg, 2 * USEC_PER_SEC)) {
         rtkit_printf("did not receive HELLO\n");
         return false;
     }
@@ -704,7 +712,7 @@ bool rtkit_boot(rtkit_dev_t *rtk)
     bool trace_dcp = strcmp(rtk->name, "dcp") == 0;
     u32 epmap[8] = {0};
     while (!got_epmap) {
-        if (!rtkit_recv_timeout(rtk, &msg, USEC_PER_SEC)) {
+        if (!rtkit_recv_timeout(rtk, &msg, 5 * USEC_PER_SEC)) {
             rtkit_printf("couldn't receive message while waiting for endpoint map\n");
             return false;
         }

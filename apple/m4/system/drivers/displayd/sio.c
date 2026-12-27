@@ -2,6 +2,7 @@
 /* Apple T8132 SIO coprocessor bring-up for DisplayPort audio (protocol 10). */
 #include "sio.h"
 #include "asc.h"
+#include "adt.h"
 #include "dart.h"
 #include "iova.h"
 #include "pmgr.h"
@@ -163,28 +164,47 @@ static int sio_set_param(u32 key, u32 val) {
     return 0;
 }
 
+static const struct {
+    u64 iova;
+    u64 phys;
+    u32 size;
+} sio_reserved_fallback[] = {
+    { 0x10000000000ULL, 0x10000d20000ULL, 0x1c000u },
+    { 0x1000001c000ULL, 0x1000128c000ULL, 0xf8000u },
+    { 0x00000030000ULL, 0x103e08cc000ULL, 0x4000u },
+    { 0x00000034000ULL, 0x103e08ac000ULL, 0x20000u },
+    { 0x00000054000ULL, 0x103e08a8000ULL, 0x4000u },
+    { 0x00000058000ULL, 0x103e08a4000ULL, 0x4000u },
+};
+
+static int sio_map_one_map(u64 iova, u64 phys, u32 size) {
+    if (dart_translate_silent(g_dart, (uintptr_t)iova))
+        return 0;
+    if (dart_map_flags(g_dart, (uintptr_t)iova,
+                (void*)(uintptr_t)phys, size, 0) != 0) {
+        printf("sio: dart map resv failed iova=0x%llx size=0x%x\n",
+                (unsigned long long)iova, size);
+        return -1;
+    }
+    return 0;
+}
+
 static int sio_map_reserved(void) {
-    static const struct {
-        u64 iova;
-        u64 phys;
-        u32 size;
-    } maps[] = {
-        { 0x10000000000ULL, 0x10000d20000ULL, 0x1c000u },
-        { 0x1000001c000ULL, 0x1000128c000ULL, 0xf8000u },
-        { 0x00000030000ULL, 0x103e08cc000ULL, 0x4000u },
-        { 0x00000034000ULL, 0x103e08ac000ULL, 0x20000u },
-        { 0x00000054000ULL, 0x103e08a8000ULL, 0x4000u },
-        { 0x00000058000ULL, 0x103e08a4000ULL, 0x4000u },
-    };
-    for (unsigned i = 0; i < sizeof(maps) / sizeof(maps[0]); i++) {
-        if (dart_translate_silent(g_dart, (uintptr_t)maps[i].iova))
-            continue;
-        if (dart_map_flags(g_dart, (uintptr_t)maps[i].iova,
-                    (void*)(uintptr_t)maps[i].phys, maps[i].size, 0) != 0) {
-            printf("sio: dart map resv %u failed iova=0x%llx size=0x%x\n", i,
-                    (unsigned long long)maps[i].iova, maps[i].size);
-            return -1;
+    struct adt_reserved_map maps[12];
+    int n = adt_get_dt_reserved_maps(0x3ade00000ULL, false, maps,
+            (int)ARRAY_SIZE(maps));
+    if (n > 0) {
+        for (int i = 0; i < n; i++) {
+            if (sio_map_one_map(maps[i].iova, maps[i].phys, maps[i].size) != 0)
+                return -1;
         }
+        return 0;
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(sio_reserved_fallback); i++) {
+        if (sio_map_one_map(sio_reserved_fallback[i].iova,
+                    sio_reserved_fallback[i].phys,
+                    sio_reserved_fallback[i].size) != 0)
+            return -1;
     }
     return 0;
 }

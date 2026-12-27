@@ -29,5 +29,6 @@
 @/bin/ipcserv /drivers/m4/hid_moused /dev/mouse1 /dev/bt0 bt
 @/bin/ipcserv /drivers/m4/hid_keybd /dev/keyb1 /dev/bt0 bt
 @/bin/ipcserv /drivers/m4/powerd /dev/power0
+@/bin/bgrun /bin/m4bootarm
 # NFSv3 mount waits for DHCP in a detached script so UI start is not blocked.
 @/bin/shell /etc/m4-nfs.rd &

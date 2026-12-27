@@ -96,6 +96,12 @@ static const agx_shader_desc_t *agx_shader_desc(uint32_t id)
 #define L2_VA 0x58200000ULL
 #define HANDOFF_VA 0x58300000ULL
 
+static uint64_t g_ttbs_phys = TTBS_PHYS;
+static uint64_t g_pagetables_phys = PAGETABLES_PHYS;
+static uint32_t g_pagetables_size = PAGETABLES_SIZE;
+static uint64_t g_l2_phys = L2_PHYS;
+static uint64_t g_handoff_phys = HANDOFF_PHYS;
+
 #define ROOT_ADDRESS (FW_VA_BASE + 0x00100000ULL)
 #define BUNDLE_ADDRESS (FW_VA_BASE + 0xc04d8000ULL)
 #define EXTRA0_VA (FW_VA_BASE + 0x0003eb00ULL)
@@ -535,7 +541,7 @@ static int alias_fw_to_ctx(int slot, uint64_t low_va, uint64_t high_va,
 }
 
 static int publish_ctx(int slot, uint64_t high_root) {
-    uint64_t at = TTBS_PHYS + (uint64_t)slot * 16;
+    uint64_t at = g_ttbs_phys + (uint64_t)slot * 16;
     if (wr64_pa(at, 0) || wr64_pa(at + 8, 0))
         return -1;
     agx_tlbi();
@@ -604,12 +610,120 @@ static uint32_t opening_operand_page(uint32_t index) {
     return 0x7000420000U + (index / 512u) * 0x208000u + (index % 512u) * 0x1000u;
 }
 
+static uint32_t agx_fdt_be32(const uint8_t* p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | p[3];
+}
+
+static uint64_t agx_fdt_be64(const uint8_t* p) {
+    return ((uint64_t)agx_fdt_be32(p) << 32) | agx_fdt_be32(p + 4);
+}
+
+static void agx_load_uat_from_dt(void) {
+    static int done;
+    if (done)
+        return;
+    done = 1;
+    const uint64_t BI_VA = 0x58400000ULL;
+    const uint64_t DT_VA = 0x58500000ULL;
+    ewokos_addr_t r = syscall3(SYS_MEM_MAP_NOCACHE, (ewokos_addr_t)BI_VA,
+            (ewokos_addr_t)APPLE_M4_BOOTINFO_PHYS, 0x10000);
+    if (r != (ewokos_addr_t)BI_VA)
+        return;
+    const apple_m4_bootinfo_t* bi = (const apple_m4_bootinfo_t*)(uintptr_t)BI_VA;
+    if (bi->magic != APPLE_M4_BOOTINFO_MAGIC || !bi->dtb_addr || bi->dtb_size < 40)
+        return;
+    uint32_t map_size = ((uint32_t)bi->dtb_size + 0x3fffu) & ~0x3fffu;
+    r = syscall3(SYS_MEM_MAP_NOCACHE, (ewokos_addr_t)DT_VA,
+            (ewokos_addr_t)bi->dtb_addr, map_size);
+    if (r != (ewokos_addr_t)DT_VA)
+        return;
+    const uint8_t* fdt = (const uint8_t*)(uintptr_t)DT_VA;
+    if (agx_fdt_be32(fdt) != 0xd00dfeedu)
+        return;
+    uint32_t total = agx_fdt_be32(fdt + 4);
+    uint32_t off_struct = agx_fdt_be32(fdt + 8);
+    uint32_t off_strings = agx_fdt_be32(fdt + 12);
+    uint32_t size_strings = agx_fdt_be32(fdt + 32);
+    if (total > map_size || total < 40 || off_struct >= total ||
+            off_strings > total || size_strings > total - off_strings)
+        return;
+    struct {
+        const char* name;
+        int have_reg;
+        uint64_t base;
+        uint64_t size;
+    } stack[16];
+    int depth = 0;
+    const uint8_t* p = fdt + off_struct;
+    const uint8_t* end = fdt + total;
+    while (p + 4 <= end) {
+        uint32_t tok = agx_fdt_be32(p);
+        p += 4;
+        if (tok == 1) {
+            if (depth >= (int)(sizeof(stack) / sizeof(stack[0])))
+                break;
+            const char* name = (const char*)p;
+            size_t nlen = 0;
+            while (p + nlen < end && name[nlen])
+                nlen++;
+            if (p + nlen >= end)
+                break;
+            p += (nlen + 1 + 3) & ~3u;
+            stack[depth].name = name;
+            stack[depth].have_reg = 0;
+            stack[depth].base = 0;
+            stack[depth].size = 0;
+            depth++;
+        } else if (tok == 2) {
+            if (depth > 0) {
+                depth--;
+                if (stack[depth].have_reg) {
+                    if (!strncmp(stack[depth].name, "uat-ttbs", 8))
+                        g_ttbs_phys = stack[depth].base;
+                    else if (!strncmp(stack[depth].name, "uat-pagetables", 14)) {
+                        g_pagetables_phys = stack[depth].base;
+                        g_pagetables_size = (uint32_t)stack[depth].size;
+                    } else if (!strncmp(stack[depth].name, "uat-l2", 6))
+                        g_l2_phys = stack[depth].base;
+                    else if (!strncmp(stack[depth].name, "uat-handoff", 11))
+                        g_handoff_phys = stack[depth].base;
+                }
+            }
+        } else if (tok == 3) {
+            if (p + 8 > end)
+                break;
+            uint32_t plen = agx_fdt_be32(p);
+            uint32_t nameoff = agx_fdt_be32(p + 4);
+            p += 8;
+            if (plen > (uint32_t)(end - p) || nameoff >= size_strings)
+                break;
+            const char* pname = (const char*)(fdt + off_strings + nameoff);
+            if (depth > 0 && !strcmp(pname, "reg") && plen >= 16) {
+                stack[depth - 1].have_reg = 1;
+                stack[depth - 1].base = agx_fdt_be64(p);
+                stack[depth - 1].size = agx_fdt_be64(p + 8);
+            }
+            p += (plen + 3) & ~3u;
+        } else if (tok == 4) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    klog("agx: uat handoff=0x%llx l2=0x%llx pt=0x%llx/%x ttbs=0x%llx\n",
+            (unsigned long long)g_handoff_phys, (unsigned long long)g_l2_phys,
+            (unsigned long long)g_pagetables_phys, g_pagetables_size,
+            (unsigned long long)g_ttbs_phys);
+}
+
 static int agx_setup_memory(void) {
-    if (!map_res(TTBS_VA, TTBS_PHYS, 0x4000)) return -1;
-    if (!map_res(PAGETABLES_VA, PAGETABLES_PHYS, PAGETABLES_SIZE)) return -1;
-    if (!map_res(L2_VA, L2_PHYS, 0x4000)) return -1;
-    if (!map_res(HANDOFF_VA, HANDOFF_PHYS, 0x4000)) return -1;
-    g_fw_root = PAGETABLES_PHYS;
+    agx_load_uat_from_dt();
+    if (!map_res(TTBS_VA, g_ttbs_phys, 0x4000)) return -1;
+    if (!map_res(PAGETABLES_VA, g_pagetables_phys, g_pagetables_size)) return -1;
+    if (!map_res(L2_VA, g_l2_phys, 0x4000)) return -1;
+    if (!map_res(HANDOFF_VA, g_handoff_phys, 0x4000)) return -1;
+    g_fw_root = g_pagetables_phys;
     for (int i = 0; i < 2; i++) {
         g_ctx_low[i] = agx_alloc(AGX_PAGE, NULL);
         g_ctx_high[i] = agx_alloc(AGX_PAGE, NULL);
@@ -897,7 +1011,7 @@ static uint8_t* alloc_user_region(uint64_t va, uint32_t size, uint64_t flags) {
 }
 
 static int publish_user_ctx(uint32_t asid) {
-    uint64_t at = TTBS_PHYS + (uint64_t)asid * 16;
+    uint64_t at = g_ttbs_phys + (uint64_t)asid * 16;
     if (wr64_pa(at, 0) || wr64_pa(at + 8, 0))
         return -1;
     agx_tlbi();
@@ -1239,7 +1353,7 @@ static int agx_hw_boot(void) {
     klog("agx: sgx id=0x%08x feat0=0x%08x counts1=0x%08x counts2=0x%08x\n",
             r32(sgx_base, 0x00d04000), r32(sgx_base, 0x00d04008),
             r32(sgx_base, 0x00d04010), r32(sgx_base, 0x00d04014));
-    uint8_t* ho = map_res_dev(AGX_HANDOFF_VA, APPLE_M4_GPU_HANDOFF_PHYS,
+    uint8_t* ho = map_res_dev(AGX_HANDOFF_VA, g_handoff_phys,
             APPLE_M4_GPU_UAT_PAGE_SIZE);
     if (!ho)
         return -1;
@@ -1252,7 +1366,7 @@ static int agx_hw_boot(void) {
             r32((uint64_t)(uintptr_t)ho, 4), r32((uint64_t)(uintptr_t)ho, 0),
             r32((uint64_t)(uintptr_t)ho, 0x18));
 
-    uint8_t* tt = map_res_dev(AGX_TTBS_BOOT_VA, APPLE_M4_GPU_UAT_TTBS_PHYS,
+    uint8_t* tt = map_res_dev(AGX_TTBS_BOOT_VA, g_ttbs_phys,
             APPLE_M4_GPU_UAT_PAGE_SIZE);
     if (!tt)
         return -1;

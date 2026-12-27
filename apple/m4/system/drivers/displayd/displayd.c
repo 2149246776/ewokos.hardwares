@@ -19,8 +19,11 @@
 #include "m4_plat.h"
 #include "soc.h"
 #include "firmware.h"
+#include "adt.h"
 #include "dcp.h"
 #include "dcp_iboot.h"
+#include "rtkit.h"
+#include "kboot.h"
 #include "dcp/dptx_phy.h"
 #include "dcp/dcp_audio.h"
 #include "sio.h"
@@ -47,6 +50,11 @@ static u64 g_fb_map_size;
 static u32 g_ext_pd_port;
 static int g_ext_hpd_state = -1;
 static int g_usb4_started[BSP_USBPD_PORTS];
+static u32 g_cur_w, g_cur_h, g_cur_fps, g_cur_bpp, g_cur_enc, g_cur_col, g_cur_eotf;
+static int g_cur_valid;
+static int g_primary_hpd_state = -1;
+static int g_mode_change_cnt;
+static int g_hotplug_mode_ticks;
 static int g_dp_audio_on;
 static u32 g_color_max_bpp = 32;
 static pthread_mutex_t g_dcp_io_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -83,14 +91,16 @@ static void print_fps(u32 fps) {
 }
 
 static void choose_timing(dcp_timing_mode_t* modes, int cnt,
-        dcp_timing_mode_t* best) {
-    for (int i = 0; i < cnt; i++) {
-        printf("displayd: timing[%d] %ux%u valid=%u fps=",
-                i, modes[i].width, modes[i].height, modes[i].valid);
-        print_fps(modes[i].fps);
-        printf(" flags=%02x bytes=%llu\n",
-                modes[i].pad[0],
-                (unsigned long long)modes[i].width * modes[i].height * 4ULL);
+        dcp_timing_mode_t* best, int verbose) {
+    if (verbose) {
+        for (int i = 0; i < cnt; i++) {
+            printf("displayd: timing[%d] %ux%u valid=%u fps=",
+                    i, modes[i].width, modes[i].height, modes[i].valid);
+            print_fps(modes[i].fps);
+            printf(" flags=%02x bytes=%llu\n",
+                    modes[i].pad[0],
+                    (unsigned long long)modes[i].width * modes[i].height * 4ULL);
+        }
     }
 #define COMPARE(a, b) { \
         long _a = (long)(a), _b = (long)(b); \
@@ -100,30 +110,34 @@ static void choose_timing(dcp_timing_mode_t* modes, int cnt,
     *best = modes[0];
     for (int i = 1; i < cnt; i++) {
         COMPARE(modes[i].valid, best->valid);
-        /* Prefer natural sink modes (flags 0), then non-firmware-synthetic
-         * modes (bit 6 clear); some EDID entries carry extra flag bits and
-         * are rejected by the firmware/Linux (e.g. 4K@75 vblank < 300us). */
-        COMPARE(modes[i].pad[0] == 0, best->pad[0] == 0);
+        /* Exclude only firmware-synthetic standard modes (bit 6).  Sink
+         * EDID timings may carry other flag bits (e.g. ultrawide 5120x1440
+         * with 0x88/0xa0); requiring flags==0 wrongly discarded them and
+         * stretched 16:9 onto a 32:9 panel. */
         COMPARE((modes[i].pad[0] & 0x40u) == 0, (best->pad[0] & 0x40u) == 0);
         COMPARE(modes[i].width, best->width);
         COMPARE(modes[i].height, best->height);
         COMPARE(modes[i].fps, best->fps);
     }
 #undef COMPARE
-    printf("displayd: timing %dx%d valid=%u fps=", best->width,
-            best->height, best->valid);
-    print_fps(best->fps);
-    printf(" pad=%02x%02x%02x%02x%02x%02x%02x%02x\n",
-            best->pad[0], best->pad[1], best->pad[2], best->pad[3],
-            best->pad[4], best->pad[5], best->pad[6], best->pad[7]);
+    if (verbose) {
+        printf("displayd: timing %dx%d valid=%u fps=", best->width,
+                best->height, best->valid);
+        print_fps(best->fps);
+        printf(" pad=%02x%02x%02x%02x%02x%02x%02x%02x\n",
+                best->pad[0], best->pad[1], best->pad[2], best->pad[3],
+                best->pad[4], best->pad[5], best->pad[6], best->pad[7]);
+    }
 }
 
 static void choose_color(dcp_color_mode_t* modes, int cnt,
-        dcp_color_mode_t* best, u32 max_bpp) {
-    for (int i = 0; i < cnt; i++)
-        printf("displayd: color[%d] valid=%u colorimetry=%u eotf=%u enc=%u bpp=%u\n",
-                i, modes[i].valid, modes[i].colorimetry, modes[i].eotf,
-                modes[i].encoding, modes[i].bpp);
+        dcp_color_mode_t* best, u32 max_bpp, int verbose) {
+    if (verbose) {
+        for (int i = 0; i < cnt; i++)
+            printf("displayd: color[%d] valid=%u colorimetry=%u eotf=%u enc=%u bpp=%u\n",
+                    i, modes[i].valid, modes[i].colorimetry, modes[i].eotf,
+                    modes[i].encoding, modes[i].bpp);
+    }
 #define COMPARE(a, b) { \
         long _a = (long)(a), _b = (long)(b); \
         if (_a > _b) { *best = modes[i]; continue; } \
@@ -139,8 +153,10 @@ static void choose_color(dcp_color_mode_t* modes, int cnt,
         COMPARE(-(long)modes[i].eotf, -(long)best->eotf);
     }
 #undef COMPARE
-    printf("displayd: color valid=%u bpp=%u colorimetry=%u eotf=%u enc=%u\n",
-            best->valid, best->bpp, best->colorimetry, best->eotf, best->encoding);
+    if (verbose)
+        printf("displayd: color valid=%u bpp=%u colorimetry=%u eotf=%u enc=%u\n",
+                best->valid, best->bpp, best->colorimetry, best->eotf,
+                best->encoding);
 }
 
 static u64 map_framebuffer_iova(dcp_dev_t* dcp, u64 pa, u64 size) {
@@ -264,7 +280,7 @@ static int displayd_program_mode(int timing_cnt, int color_cnt) {
         return -1;
     }
     dcp_timing_mode_t tbest;
-    choose_timing(tmodes, timing_cnt, &tbest);
+    choose_timing(tmodes, timing_cnt, &tbest, 1);
     if (!tbest.valid || !tbest.width || !tbest.height || tbest.width > 8192 ||
         tbest.height > 8192 || tbest.fps < (1u << 16)) {
         printf("displayd: invalid timing mode\n");
@@ -281,7 +297,7 @@ static int displayd_program_mode(int timing_cnt, int color_cnt) {
         return -1;
     }
     dcp_color_mode_t cbest;
-    choose_color(cmodes, color_cnt, &cbest, g_color_max_bpp);
+    choose_color(cmodes, color_cnt, &cbest, g_color_max_bpp, 1);
     if (!cbest.valid || cbest.bpp < 24 || cbest.bpp > g_color_max_bpp) {
         printf("displayd: invalid color mode\n");
         return -1;
@@ -315,7 +331,7 @@ static int displayd_program_mode(int timing_cnt, int color_cnt) {
         ret = dcp_ib_get_timing_modes(g_iboot, &rtm);
         if (ret == rt_cnt) {
             dcp_timing_mode_t rbest;
-            choose_timing(rtm, ret, &rbest);
+            choose_timing(rtm, ret, &rbest, 1);
             if (rbest.valid && rbest.width && rbest.height) {
                 tbest = rbest;
             }
@@ -324,7 +340,7 @@ static int displayd_program_mode(int timing_cnt, int color_cnt) {
         ret = dcp_ib_get_color_modes(g_iboot, &rcm);
         if (ret == rc_cnt) {
             dcp_color_mode_t rcb;
-            choose_color(rcm, ret, &rcb, g_color_max_bpp);
+            choose_color(rcm, ret, &rcb, g_color_max_bpp, 1);
             if (rcb.valid && rcb.bpp >= 24 && rcb.bpp <= g_color_max_bpp) {
                 cbest = rcb;
             }
@@ -357,6 +373,15 @@ static int displayd_program_mode(int timing_cnt, int color_cnt) {
         return -1;
     }
     printf("displayd: surface set ret=%d\n", ret);
+    g_cur_w = tbest.width;
+    g_cur_h = tbest.height;
+    g_cur_fps = tbest.fps;
+    g_cur_bpp = cbest.bpp;
+    g_cur_enc = cbest.encoding;
+    g_cur_col = cbest.colorimetry;
+    g_cur_eotf = cbest.eotf;
+    g_cur_valid = 1;
+    g_mode_change_cnt = 0;
     u32 fb_stride = (tbest.width * 4u + 63u) & ~63u;
     publish_fb_geometry(tbest.width, tbest.height, cbest.bpp,
             APPLE_M4_FB_FMT_BGRA);
@@ -417,7 +442,7 @@ static int displayd_wait_pd_hpd(int pd_port, int timeout_ms) {
 static int displayd_try_bringup(const display_config_t* cfg) {
     printf("displayd: try dcp=%s dptx=%s index=%u\n", cfg->dcp,
             cfg->dptx_phy, cfg->dcp_index);
-    os_firmware.version = V13_5;
+    adt_init_runtime();
     chip_id = T8132;
     is_mac = 1;
 
@@ -501,6 +526,8 @@ static int displayd_try_bringup(const display_config_t* cfg) {
 
     g_ext_pd_port = cfg->pd_port > 0 ? (u32)cfg->pd_port : 0;
     g_ext_hpd_state = 1;
+    if (cfg->pd_port <= 0)
+        g_primary_hpd_state = 1;
     return displayd_program_mode(timing_cnt, color_cnt);
 }
 
@@ -810,6 +837,106 @@ static int dp_audio_dev_cntl(int cmd, proto_t* in, proto_t* out) {
     }
 }
 
+static int displayd_get_hpd_quiet(int* timing_cnt, int* color_cnt) {
+    dcp_ib_set_quiet(1);
+    pthread_mutex_lock(&g_dcp_io_lock);
+    int hpd = dcp_ib_get_hpd(g_iboot, timing_cnt, color_cnt);
+    pthread_mutex_unlock(&g_dcp_io_lock);
+    dcp_ib_set_quiet(0);
+    return hpd;
+}
+
+static int displayd_select_modes(int timing_cnt, int color_cnt,
+        dcp_timing_mode_t* tbest, dcp_color_mode_t* cbest) {
+    dcp_timing_mode_t* tmodes = NULL;
+    dcp_color_mode_t* cmodes = NULL;
+    dcp_ib_set_quiet(1);
+    int r = dcp_ib_get_timing_modes(g_iboot, &tmodes);
+    if (r < 0 || r != timing_cnt || !tmodes) {
+        dcp_ib_set_quiet(0);
+        return -1;
+    }
+    choose_timing(tmodes, timing_cnt, tbest, 0);
+    r = dcp_ib_get_color_modes(g_iboot, &cmodes);
+    if (r < 0 || r != color_cnt || !cmodes) {
+        dcp_ib_set_quiet(0);
+        return -1;
+    }
+    choose_color(cmodes, color_cnt, cbest, g_color_max_bpp, 0);
+    dcp_ib_set_quiet(0);
+    return 0;
+}
+
+static void displayd_hotplug_poll(void) {
+    if (!g_dcp || !g_iboot)
+        return;
+    int timing_cnt = 0, color_cnt = 0;
+    int hpd = displayd_get_hpd_quiet(&timing_cnt, &color_cnt);
+    if (hpd < 0)
+        return;
+
+    if (g_ext_pd_port == 0) {
+        if (!hpd || timing_cnt <= 0 || color_cnt <= 0) {
+            if (g_primary_hpd_state != 0) {
+                printf("displayd: primary HPD 1 -> 0\n");
+                g_primary_hpd_state = 0;
+                g_mode_change_cnt = 0;
+            }
+            return;
+        }
+        if (g_primary_hpd_state == 0) {
+            printf("displayd: primary HPD 0 -> 1\n");
+            for (int i = 0; i < 20; i++) {
+                pthread_mutex_lock(&g_dcp_io_lock);
+                (void)dcp_work(g_dcp);
+                pthread_mutex_unlock(&g_dcp_io_lock);
+                hpd = displayd_get_hpd_quiet(&timing_cnt, &color_cnt);
+                if (hpd > 0 && timing_cnt > 0 && color_cnt > 0)
+                    break;
+                usleep(100000);
+            }
+            g_primary_hpd_state = 1;
+            if (hpd > 0 && timing_cnt > 0 && color_cnt > 0) {
+                printf("displayd: primary reconnect programming mode\n");
+                pthread_mutex_lock(&g_dcp_io_lock);
+                (void)displayd_program_mode(timing_cnt, color_cnt);
+                pthread_mutex_unlock(&g_dcp_io_lock);
+            }
+            return;
+        }
+    } else if (!hpd || timing_cnt <= 0 || color_cnt <= 0) {
+        return;
+    }
+
+    /* HPD may stay high while a monitor swaps EDID/resolution; compare the
+     * selected mode periodically and reprogram after it is stable. */
+    if ((++g_hotplug_mode_ticks % 2) != 0)
+        return;
+    dcp_timing_mode_t tb;
+    dcp_color_mode_t cb;
+    pthread_mutex_lock(&g_dcp_io_lock);
+    int sr = displayd_select_modes(timing_cnt, color_cnt, &tb, &cb);
+    pthread_mutex_unlock(&g_dcp_io_lock);
+    if (sr < 0)
+        return;
+    int changed = !g_cur_valid || tb.width != g_cur_w || tb.height != g_cur_h ||
+            tb.fps != g_cur_fps || cb.bpp != g_cur_bpp ||
+            cb.encoding != g_cur_enc || cb.eotf != g_cur_eotf ||
+            cb.colorimetry != g_cur_col;
+    if (!changed) {
+        g_mode_change_cnt = 0;
+        return;
+    }
+    if (++g_mode_change_cnt < 2)
+        return;
+    printf("displayd: hotplug mode change %ux%u -> %ux%u\n",
+            g_cur_w, g_cur_h, tb.width, tb.height);
+    g_mode_change_cnt = 0;
+    pthread_mutex_lock(&g_dcp_io_lock);
+    (void)displayd_program_mode(timing_cnt, color_cnt);
+    pthread_mutex_unlock(&g_dcp_io_lock);
+}
+
 static void* dcp_work_thread(void* arg) {
     (void)arg;
     int last_err = 0;
@@ -825,6 +952,7 @@ static void* dcp_work_thread(void* arg) {
         }
         if (++hpd_polls >= 50) {
             hpd_polls = 0;
+            displayd_hotplug_poll();
             if (g_ext_pd_port > 0 && g_iboot) {
                 bsp_usbpd_port_t ps;
                 memset(&ps, 0, sizeof(ps));
@@ -898,6 +1026,8 @@ static int fb_hw_init(uint32_t w, uint32_t h, uint32_t dep) {
         (void)write(fd, "1\n", 2);
         close(fd);
     }
+    rtkit_set_syslog_printing(0);
+    kboot_set_quiet(1);
     if (!_dcp_thread_started) {
         if (pthread_create(&_dcp_tid, NULL, dcp_work_thread, NULL) == 0) {
             pthread_detach(_dcp_tid);

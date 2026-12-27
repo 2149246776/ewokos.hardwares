@@ -184,6 +184,13 @@ int dcp_ib_shutdown(dcp_iboot_if_t *iboot)
     return 0;
 }
 
+static int g_ib_quiet;
+
+void dcp_ib_set_quiet(int quiet)
+{
+    g_ib_quiet = !!quiet;
+}
+
 static int dcp_ib_cmd(dcp_iboot_if_t *iboot, int op, size_t in_size)
 {
     size_t rxsize = RXBUF_LEN;
@@ -212,14 +219,16 @@ static int dcp_ib_cmd(dcp_iboot_if_t *iboot, int op, size_t in_size)
     iboot->reply_size = 0;
     int ret = afk_epic_command(iboot->epic, iboot->channel, 0xc0, iboot->txbuf,
                               sizeof(struct txcmd) + in_size, iboot->rxbuf, &rxsize);
-    char result[160];
-    int prefix = snprintf(result, sizeof(result), "op=%d ret=%d bytes=%lu head=", op, ret,
-                          (unsigned long)rxsize);
-    size_t head_size = ret < 0 ? 0 : rxsize < 16 ? rxsize : 16;
-    for (size_t i = 0; i < head_size; i++)
-        snprintf(result + prefix + 2 * i, 3, "%02x", (unsigned int)iboot->rxbuf[i]);
-    result[prefix + 2 * head_size] = 0;
-    kboot_set_chosen("asahi,iboot-interface-result", result);
+    if (!g_ib_quiet) {
+        char result[160];
+        int prefix = snprintf(result, sizeof(result), "op=%d ret=%d bytes=%lu head=", op, ret,
+                              (unsigned long)rxsize);
+        size_t head_size = ret < 0 ? 0 : rxsize < 16 ? rxsize : 16;
+        for (size_t i = 0; i < head_size; i++)
+            snprintf(result + prefix + 2 * i, 3, "%02x", (unsigned int)iboot->rxbuf[i]);
+        result[prefix + 2 * head_size] = 0;
+        kboot_set_chosen("asahi,iboot-interface-result", result);
+    }
     if (ret < 0)
         return ret;
     iboot->reply_size = rxsize;

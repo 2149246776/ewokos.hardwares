@@ -37,10 +37,8 @@ static int dcp_m4_hdmi_power(const display_config_t *cfg)
         !adt_getprop_exact(adt, node, "function-dp2hdmi_pwr_en", &dp2hdmi_pwr,
                            sizeof(dp2hdmi_pwr)) ||
         !adt_getprop_exact(adt, node, "function-hdmi_pwr_en", &hdmi_pwr, sizeof(hdmi_pwr)) ||
-        memcmp(dp2hdmi_pwr.four_cc, "4WKp", 4) || memcmp(hdmi_pwr.four_cc, "4WKp", 4) ||
-        dp2hdmi_pwr.gpio != 'gP1a' || hdmi_pwr.gpio != 'gP0f' || dp2hdmi_pwr.unk != 0 ||
-        hdmi_pwr.unk != 0x800000 || !dp2hdmi_pwr.phandle ||
-        dp2hdmi_pwr.phandle != hdmi_pwr.phandle ||
+        !dp2hdmi_pwr.gpio || !hdmi_pwr.gpio || dp2hdmi_pwr.gpio == hdmi_pwr.gpio ||
+        !dp2hdmi_pwr.phandle || dp2hdmi_pwr.phandle != hdmi_pwr.phandle ||
         adt_find_phandle_path(adt, "/arm-io/smc", dp2hdmi_pwr.phandle, smc_path,
                               ARRAY_SIZE(smc_path), NULL, 0) < 0) {
         printf("dcp: invalid M4 HDMI SMC GPIO functions\n");
@@ -193,12 +191,21 @@ static int dcp_create_firmware_mappings(const display_config_t *cfg, dcp_dev_t *
 
     for (unsigned int i = 0; i < count; i++) {
         u64 iova = seg[i].remap & ~asc_dram_mask;
-        if (dart_translate_silent(dcp->dart_dcp, iova))
+        size_t len = ALIGN_UP(seg[i].size, SZ_16K);
+        bool complete = true;
+        for (size_t off = 0; off < len; off += SZ_16K) {
+            void *want = (void *)(uintptr_t)(seg[i].phys + off);
+            if (dart_translate_silent(dcp->dart_dcp, iova + off) != want) {
+                complete = false;
+                break;
+            }
+        }
+        if (complete)
             continue;
 
-        size_t len = ALIGN_UP(seg[i].size, SZ_16K);
-        u32 flags = i == 0 ? 0b0100 : 0; // TEXT gets this bit set?
+        u32 flags = seg[i].unk == 1 ? 0b0100 : 0; /* firmware __TEXT */
         printf("dcp: Mapping segment #%u %lx -> %lx [%lx]\n", i, iova, seg[i].phys, len);
+        dart_unmap(dcp->dart_dcp, iova, len);
         if (dart_map_flags(dcp->dart_dcp, iova, (void *)seg[i].phys, len, flags)) {
             printf("dcp: Failed to map segment\n");
             return -1;
@@ -244,9 +251,22 @@ dcp_dev_t *dcp_init(const display_config_t *cfg)
 
         strncpy(dcp_pmgr_dev, cfg->pmgr_dev, sizeof(dcp_pmgr_dev));
         dcp_die = cfg->die;
+        bool dcp_was_active = m4_mini && pmgr_adt_power_is_active(cfg->dcp) == 1;
         kboot_set_chosen("asahi,display-progress", "hdmi-clock");
         if (pmgr_adt_power_enable(cfg->dcp) < 0 || pmgr_adt_power_enable(cfg->dptx_phy) < 0)
             return NULL;
+        if (dcp_was_active) {
+            printf("dcp: power-cycling active DCP domain\n");
+            if (pmgr_adt_power_disable(cfg->dcp) < 0) {
+                printf("dcp: failed to power down active DCP domain\n");
+                return NULL;
+            }
+            mdelay(5);
+            if (pmgr_adt_power_enable(cfg->dcp) < 0) {
+                printf("dcp: failed to re-enable DCP domain\n");
+                return NULL;
+            }
+        }
         if (m4_mini && (pmgr_adt_power_is_active(cfg->dcp) != 1 ||
                         pmgr_adt_power_is_active(cfg->dptx_phy) != 1)) {
             printf("dcp: display or PHY power domain is not active\n");

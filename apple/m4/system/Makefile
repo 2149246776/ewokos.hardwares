@@ -21,7 +21,7 @@ include $(SYS_ROOT_DIR)/platform/make.inc
 basic: basic_sys
 	@$(MAKE) final
 
-desktop: desktop_sys
+desktop: desktop_sys 3d_apps
 	@$(MAKE) final
 
 platform_headers:
@@ -89,10 +89,14 @@ desktop_sys: basic_sys
 	@cp -p $(SYS_ROOT_DIR)/xwin/etc/x/x.json ${TARGET_DIR}/etc/x/x.json
 	@cp -Rp etc/xwin/. ${TARGET_DIR}/etc/
 
+3d_apps:
+	$(MAKE) -C $(EWOKOS_ROOT_DIR)/projects/3dapps/opengl/ocean HW=$(HW) ARCH=$(ARCH)
+	$(MAKE) -C $(EWOKOS_ROOT_DIR)/projects/3dapps/opengl/teapot HW=$(HW) ARCH=$(ARCH)
+
 clean:
 	@for dir in libs bin drivers; do $(MAKE) -C $$dir clean; done
 	$(MAKE) -C $(SYS_ROOT_DIR)/basic clean
 	rm -rf $(BUILD_DIR)
 	rm -rf build_$(ARCH)
 
-.PHONY: all basic basic_sys desktop desktop_sys platform_headers clean
+.PHONY: all basic basic_sys desktop desktop_sys 3d_apps platform_headers clean

@@ -251,69 +251,30 @@ dart_dev_t* dart_init_fdt(void* dt, u32 phandle, int device, bool keep_pts) {
 }
 int dart_setup_pt_region(dart_dev_t* dart, const char* path, int device, u64 vm_base) {
     (void)device;
-    if (!dart || !dart->l1[0] || !path)
+    if (!dart || !dart->l1[0])
         return -1;
-    u64 region[2];
-    if (strstr(path, "dart-dcpext1")) {
-        region[0] = 0x103FFE2C000ULL;
-        region[1] = 0x103FFE5C000ULL;
-    } else if (strstr(path, "dart-dispext1")) {
-        region[0] = 0x103FFE5C000ULL;
-        region[1] = 0x103FFE7C000ULL;
-    } else if (strstr(path, "dart-dcpext0")) {
-        region[0] = 0x103FFE8C000ULL;
-        region[1] = 0x103FFEBC000ULL;
-    } else if (strstr(path, "dart-dispext0")) {
-        /* ADT pt-region-0 on J773g (dart-dispext0). */
-        region[0] = 0x103FFEBC000ULL;
-        region[1] = 0x103FFEDC000ULL;
-    } else if (strstr(path, "dart-dcp")) {
-        /* ADT pt-region-23 on J773g (dart-dcp). */
-        region[0] = 0x103FFEEC000ULL;
-        region[1] = 0x103FFF1C000ULL;
-    } else if (strstr(path, "dart-disp0")) {
-        /* ADT pt-region-0 on J773g (dart-disp0). */
-        region[0] = 0x103FFF1C000ULL;
-        region[1] = 0x103FFF3C000ULL;
-    } else {
-        return 0;
-    }
-    u64 tbl_count = (region[1] - region[0]) / DART_PAGE;
-    if (tbl_count < 2 || tbl_count > 64) {
-        printf("displayd: dart %s invalid pt-region count %lu\n", path, tbl_count);
+    if (!path)
         return -1;
-    }
-
-    /* The first page of the region may hold the L1 table itself. */
-    u64 l2_free = region[0] + DART_PAGE;
-    for (u64 index = 0; index < 2048; index++) {
-        u64 entry = dart->l1[0][index];
-        if (!(entry & DART_PTE_VALID))
-            continue;
-        u64 off = dart_pte_to_phys(entry);
-        if (off >= l2_free && off < region[1])
-            l2_free = off + DART_PAGE;
-    }
-
+    /*
+     * Reuse the live L1 table from firmware, but allocate any missing L2
+     * tables through the normal DMA allocator.  The old firmware layout also
+     * reserved fixed physical pt-region windows for these tables; those
+     * windows are not exposed in the runtime DT and can move with firmware.
+     */
     u64 vmstart = vm_base >> (14 + 11);
-    u64 want = min(2ULL, tbl_count - 1);
-    for (u64 index = 0; index < want; index++) {
+    for (u64 index = 0; index < 2; index++) {
         u32 idx = (u32)((vmstart + index) & 0x7ff);
         if (dart->l1[0][idx] & DART_PTE_VALID)
             continue;
-        if (l2_free >= region[1]) {
-            printf("displayd: dart %s out of preallocated L2 tables\n", path);
-            return -1;
-        }
-        u64* l2 = (u64*)m4_map_ram_nc(l2_free, DART_PAGE);
+        u64 phys = 0;
+        u64* l2 = (u64*)m4_dma_alloc((u32)DART_PAGE, &phys);
         if (!l2) {
-            printf("displayd: dart %s cannot map L2 table 0x%lx\n", path, l2_free);
+            printf("displayd: dart %s cannot allocate L2 table\n", path);
             return -1;
         }
         memset(l2, 0, DART_PAGE);
-        dart->l1[0][idx] = dart_pte_addr(l2_free) | DART_PTE_VALID;
-        printf("displayd: dart %s L1[%u] -> L2 0x%lx\n", path, idx, l2_free);
-        l2_free += DART_PAGE;
+        dart->l1[0][idx] = dart_pte_addr(phys) | DART_PTE_VALID;
+        printf("displayd: dart %s L1[%u] -> L2 0x%lx\n", path, idx, phys);
     }
     dma_wmb();
     dart_tlb_flush(dart);

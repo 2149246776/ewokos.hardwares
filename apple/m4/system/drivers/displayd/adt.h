@@ -19,6 +19,13 @@ struct adt_segment_ranges {
     u32 unk;
 } PACKED;
 
+struct adt_reserved_map {
+    u64 iova;
+    u64 phys;
+    u32 size;
+    u32 kind;
+};
+
 int adt_path_offset(const void* adt, const char* path);
 int adt_path_offset_trace(const void* adt, const char* path, int* offsets);
 int adt_first_child_offset(const void* adt, int nodeoffset);
@@ -31,6 +38,9 @@ int adt_find_phandle_path(const void* adt, const char* root_path, u32 phandle, i
 int adt_get_reg(const void* adt, int* path, const char* prop, int idx, u64* addr, u64* size);
 bool adt_is_compatible(const void* adt, int nodeoffset, const char* compat);
 int adt_setprop(void* adt, int nodeoffset, const char* name, void* value, size_t len);
+void adt_init_runtime(void);
+int adt_get_dt_reserved_maps(u64 controller_reg, bool normalize_dva,
+        struct adt_reserved_map* out, int max);
 
 #define ADT_GETPROP(adt, nodeoffset, name, val) \
     adt_getprop_copy(adt, nodeoffset, name, (val), sizeof(*(val)))
