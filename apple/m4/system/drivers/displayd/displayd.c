@@ -1,0 +1,862 @@
+/* SPDX-License-Identifier: MIT */
+/* Apple M4 (J773g) user-space display driver: DCP/RTKit HDMI bring-up. */
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <ewoksys/klog.h>
+#include <ewoksys/ipc.h>
+#include <sysinfo.h>
+#include <apple_m4_platform.h>
+#include <displayd/displayd.h>
+#include <graph/graph.h>
+#include <pthread.h>
+
+#include "types.h"
+#include "utils.h"
+#include "m4_plat.h"
+#include "soc.h"
+#include "firmware.h"
+#include "dcp.h"
+#include "dcp_iboot.h"
+#include "dcp/dptx_phy.h"
+#include "dcp/dcp_audio.h"
+#include "sio.h"
+#include "pmgr.h"
+#include <bsp/bsp_usbpd.h>
+#include <bsp/bsp_acio.h>
+#include <ewoksys/dma.h>
+
+static u64 fb_size;
+static u64 fb_phys;
+static u64 fb_fw_phys;
+static u64 fb_fw_size;
+static u64 fb_dma_size;
+static ewokos_addr_t fb_dma_va;
+
+static dcp_dev_t* g_dcp;
+static dcp_iboot_if_t* g_iboot;
+static disp_info_t _fb_info;
+static pthread_t _dcp_tid;
+static int _dcp_thread_started;
+static u64 g_fb_dva;
+static u64 g_fb_map_pa;
+static u64 g_fb_map_size;
+static u32 g_ext_pd_port;
+static int g_ext_hpd_state = -1;
+static int g_usb4_started[BSP_USBPD_PORTS];
+static int g_dp_audio_on;
+static pthread_mutex_t g_dcp_io_lock = PTHREAD_MUTEX_INITIALIZER;
+
+#define DP_AUDIO_CMD_OPEN   0x1001
+#define DP_AUDIO_CMD_WRITE  0x1002
+#define DP_AUDIO_CMD_STATUS 0x1003
+#define DP_AUDIO_CMD_STOP   0x1004
+#define DP_AUDIO_CMD_ACIO_FORCE 0x1005
+#define DP_AUDIO_PERIOD_BYTES 8192
+
+void m4_logf(const char* fmt, ...) {
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n <= 0)
+        return;
+    if (n >= (int)sizeof(buf))
+        n = (int)sizeof(buf) - 1;
+    (void)write(1, buf, (size_t)n);
+    kout(buf, (uint32_t)n);
+}
+
+static void print_fps(u32 fps) {
+    u32 sec = fps >> 16;
+    u32 frac = ((fps & 0xffffu) * 100u + 0x8000u) >> 16;
+    if (frac >= 100u) {
+        sec += frac / 100u;
+        frac %= 100u;
+    }
+    printf("%u.%02u", sec, frac);
+}
+
+static void choose_timing(dcp_timing_mode_t* modes, int cnt,
+        dcp_timing_mode_t* best) {
+    for (int i = 0; i < cnt; i++) {
+        printf("displayd: timing[%d] %ux%u valid=%u fps=",
+                i, modes[i].width, modes[i].height, modes[i].valid);
+        print_fps(modes[i].fps);
+        printf(" flags=%02x bytes=%llu\n",
+                modes[i].pad[0],
+                (unsigned long long)modes[i].width * modes[i].height * 4ULL);
+    }
+#define COMPARE(a, b) { \
+        long _a = (long)(a), _b = (long)(b); \
+        if (_a > _b) { *best = modes[i]; continue; } \
+        else if (_a < _b) { continue; } \
+    }
+    *best = modes[0];
+    for (int i = 1; i < cnt; i++) {
+        COMPARE(modes[i].valid, best->valid);
+        /* Byte 0 bit 6 marks standard modes the firmware adds on its own
+         * (not from the sink EDID). Prefer real sink timings. */
+        COMPARE((modes[i].pad[0] & 0x40u) == 0, (best->pad[0] & 0x40u) == 0);
+        COMPARE(modes[i].width, best->width);
+        COMPARE(modes[i].height, best->height);
+        COMPARE(modes[i].fps, best->fps);
+    }
+#undef COMPARE
+    printf("displayd: timing %dx%d valid=%u fps=", best->width,
+            best->height, best->valid);
+    print_fps(best->fps);
+    printf("\n");
+}
+
+static void choose_color(dcp_color_mode_t* modes, int cnt,
+        dcp_color_mode_t* best) {
+    for (int i = 0; i < cnt; i++)
+        printf("displayd: color[%d] valid=%u colorimetry=%u eotf=%u enc=%u bpp=%u\n",
+                i, modes[i].valid, modes[i].colorimetry, modes[i].eotf,
+                modes[i].encoding, modes[i].bpp);
+#define COMPARE(a, b) { \
+        long _a = (long)(a), _b = (long)(b); \
+        if (_a > _b) { *best = modes[i]; continue; } \
+        else if (_a < _b) { continue; } \
+    }
+    *best = modes[0];
+    for (int i = 1; i < cnt; i++) {
+        COMPARE(modes[i].valid, best->valid);
+        COMPARE(modes[i].bpp <= 32, best->bpp <= 32);
+        COMPARE(modes[i].bpp, best->bpp);
+        COMPARE(-(long)modes[i].colorimetry, -(long)best->colorimetry);
+        COMPARE(-(long)modes[i].encoding, -(long)best->encoding);
+        COMPARE(-(long)modes[i].eotf, -(long)best->eotf);
+    }
+#undef COMPARE
+    printf("displayd: color valid=%u bpp=%u colorimetry=%u eotf=%u enc=%u\n",
+            best->valid, best->bpp, best->colorimetry, best->eotf, best->encoding);
+}
+
+static u64 map_framebuffer_iova(dcp_dev_t* dcp, u64 pa, u64 size) {
+    u64 iova_dcp = dart_find_iova(dcp->dart_dcp,
+            (u64)dart_vm_base(dcp->dart_dcp) + SZ_16K, (size_t)size);
+    if (DART_IS_ERR(iova_dcp)) {
+        printf("displayd: no IOVA on dart-dcp\n");
+        return 0;
+    }
+    u64 iova_disp = dart_find_iova(dcp->dart_disp, (s64)iova_dcp, (size_t)size);
+    if (DART_IS_ERR(iova_disp)) {
+        printf("displayd: no IOVA on dart-disp0\n");
+        return 0;
+    }
+    if (iova_disp != iova_dcp) {
+        iova_dcp = dart_find_iova(dcp->dart_dcp, (s64)iova_disp, (size_t)size);
+        if (DART_IS_ERR(iova_dcp) || iova_dcp != iova_disp) {
+            printf("displayd: IOVA mismatch disp=0x%lx dcp=0x%lx\n", iova_disp, iova_dcp);
+            return 0;
+        }
+    }
+    if (dart_map(dcp->dart_disp, (uintptr_t)iova_disp, (void*)pa, (size_t)size) < 0) {
+        printf("displayd: dart-disp0 map failed\n");
+        return 0;
+    }
+    if (dart_map(dcp->dart_dcp, (uintptr_t)iova_dcp, (void*)pa, (size_t)size) < 0) {
+        printf("displayd: dart-dcp map failed\n");
+        dart_unmap(dcp->dart_disp, (uintptr_t)iova_disp, (size_t)size);
+        return 0;
+    }
+    printf("displayd: fb mapped iova=0x%lx pa=0x%lx size=0x%lx\n", iova_dcp, pa, size);
+    return iova_dcp;
+}
+
+static void publish_fb_geometry(u32 w, u32 h, u32 bpp, u32 fmt) {
+    volatile apple_m4_scratch_t* s = (volatile apple_m4_scratch_t*)
+        m4_map_ram_nc(APPLE_M4_SCRATCH_PHYS, APPLE_M4_SCRATCH_SIZE);
+    if (!s) {
+        printf("displayd: scratch map failed for fb geometry\n");
+        return;
+    }
+    s->fb_w = w;
+    s->fb_h = h;
+    s->fb_pitch = w * 4;
+    s->fb_bpp = bpp;
+    s->fb_format = fmt;
+    s->fb_owner = 0;
+    __asm__ volatile("dsb sy" ::: "memory");
+    s->fb_magic = APPLE_M4_FB_GEOM_MAGIC;
+    __asm__ volatile("dsb sy" ::: "memory");
+    printf("displayd: published fb geometry %ux%u fmt=0x%x\n", w, h, fmt);
+}
+
+static u64 displayd_prepare_fb(u32 w, u32 h) {
+    u64 need = ((u64)w * h * 4ULL + 0x3fffULL) & ~0x3fffULL;
+    if (need == 0)
+        return 0;
+    u64 pa = 0;
+    if (fb_dma_va && fb_dma_size >= need) {
+        pa = fb_phys;
+    }
+    else if (!fb_dma_va && fb_fw_phys && fb_fw_size >= need) {
+        fb_phys = fb_fw_phys;
+        fb_size = fb_fw_size;
+        pa = fb_phys;
+    }
+    else {
+        ewokos_addr_t va = dma_alloc((u32)need);
+        if (!va) {
+            printf("displayd: dynamic fb dma_alloc(%llu) failed\n",
+                    (unsigned long long)need);
+            return 0;
+        }
+        ewokos_addr_t npa = dma_phy_addr(va);
+        if (!npa) {
+            dma_free(va);
+            printf("displayd: dynamic fb dma_phy_addr failed\n");
+            return 0;
+        }
+        fb_dma_va = va;
+        fb_dma_size = need;
+        fb_phys = npa;
+        fb_size = need;
+        pa = npa;
+        printf("displayd: dynamic fb va=%llx pa=%llx size=%llu\n",
+                (unsigned long long)va, (unsigned long long)npa,
+                (unsigned long long)need);
+    }
+    if (g_fb_dva && g_fb_map_pa == pa && g_fb_map_size >= need)
+        return g_fb_dva;
+    u64 dva = map_framebuffer_iova(g_dcp, pa, need);
+    if (!dva) {
+        printf("displayd: framebuffer DART mapping failed\n");
+        return 0;
+    }
+    g_fb_dva = dva;
+    g_fb_map_pa = pa;
+    g_fb_map_size = need;
+    return dva;
+}
+
+static int displayd_program_mode(int timing_cnt, int color_cnt) {
+    int ret;
+    dcp_timing_mode_t* tmodes = NULL;
+    ret = dcp_ib_get_timing_modes(g_iboot, &tmodes);
+    if (ret < 0 || ret != timing_cnt) {
+        printf("displayd: get_timing_modes ret=%d cnt=%d\n", ret, timing_cnt);
+        return -1;
+    }
+    dcp_timing_mode_t tbest;
+    choose_timing(tmodes, timing_cnt, &tbest);
+    if (!tbest.valid || !tbest.width || !tbest.height || tbest.width > 8192 ||
+        tbest.height > 8192 || tbest.fps < (1u << 16)) {
+        printf("displayd: invalid timing mode\n");
+        return -1;
+    }
+    u64 fb_dva = displayd_prepare_fb(tbest.width, tbest.height);
+    if (!fb_dva)
+        return -1;
+
+    dcp_color_mode_t* cmodes = NULL;
+    ret = dcp_ib_get_color_modes(g_iboot, &cmodes);
+    if (ret < 0 || ret != color_cnt) {
+        printf("displayd: get_color_modes ret=%d cnt=%d\n", ret, color_cnt);
+        return -1;
+    }
+    dcp_color_mode_t cbest;
+    choose_color(cmodes, color_cnt, &cbest);
+    if (!cbest.valid || cbest.bpp < 24 || cbest.bpp > 32) {
+        printf("displayd: invalid color mode\n");
+        return -1;
+    }
+
+    if ((ret = dcp_ib_set_mode(g_iboot, &tbest, &cbest)) < 0) {
+        printf("displayd: set_mode failed %d, retrying\n", ret);
+        mdelay(500);
+        ret = dcp_ib_set_mode(g_iboot, &tbest, &cbest);
+        if (ret < 0) {
+            printf("displayd: set_mode failed twice %d\n", ret);
+            return -1;
+        }
+    }
+    printf("displayd: mode set %dx%d\n", tbest.width, tbest.height);
+
+    dcp_layer_t layer;
+    memset(&layer, 0, sizeof(layer));
+    layer.planes[0].addr = fb_dva;
+    layer.planes[0].stride = tbest.width * 4;
+    layer.planes[0].addr_format = ADDR_PLANAR;
+    layer.plane_cnt = 1;
+    layer.width = tbest.width;
+    layer.height = tbest.height;
+    layer.surface_fmt = FMT_w30r;
+    layer.colorspace = 2;
+    layer.eotf = EOTF_GAMMA_SDR;
+    layer.transform = XFRM_NONE;
+
+    ret = dcp_ib_set_surface(g_iboot, &layer);
+    if (ret < 0) {
+        printf("displayd: set_surface failed %d\n", ret);
+        return -1;
+    }
+    printf("displayd: surface set ret=%d\n", ret);
+    publish_fb_geometry(tbest.width, tbest.height, cbest.bpp,
+            APPLE_M4_FB_FMT_W30R);
+    {
+        /* timing fps is 16.16 fixed point: derive the final presentation
+           period from the negotiated mode instead of a fixed constant */
+        u64 period_us = ((1000000ULL << 16) + (u64)tbest.fps / 2ULL) /
+                (u64)tbest.fps;
+        if(period_us < 1000ULL)
+            period_us = 1000ULL;
+        if(period_us > 1000000ULL)
+            period_us = 1000000ULL;
+        fbdisplayd_set_frame_period_us((uint32_t)period_us);
+        printf("displayd: present cap %llu us\n",
+                (unsigned long long)period_us);
+    }
+    mdelay(150);
+    if (g_dcp)
+        (void)dcp_audio_probe(g_dcp);
+
+    void* fb_cpu = fb_dma_va ? (void*)fb_dma_va :
+            m4_map_ram_nc(fb_phys, (u32)fb_size);
+    if (!fb_cpu) {
+        printf("displayd: framebuffer CPU map failed\n");
+        return -1;
+    }
+    memset(&_fb_info, 0, sizeof(_fb_info));
+    _fb_info.width = tbest.width;
+    _fb_info.height = tbest.height;
+    _fb_info.vwidth = tbest.width;
+    _fb_info.vheight = tbest.height;
+    _fb_info.pitch = tbest.width * 4;
+    _fb_info.depth = 32;
+    _fb_info.pointer = (ewokos_addr_t)(uintptr_t)fb_cpu;
+    _fb_info.size = (uint32_t)fb_size;
+    _fb_info.size_max = (uint32_t)fb_size;
+    _fb_info.dma_id = -1;
+    _fb_info.phy_base = fb_phys;
+    _fb_info.bus_base = fb_phys;
+
+    printf("displayd: done\n");
+    return 0;
+}
+
+static int displayd_try_bringup(const display_config_t* cfg) {
+    printf("displayd: try dcp=%s dptx=%s index=%u\n", cfg->dcp,
+            cfg->dptx_phy, cfg->dcp_index);
+    os_firmware.version = V13_5;
+    chip_id = T8132;
+    is_mac = 1;
+
+    g_dcp = dcp_init(cfg);
+    if (!g_dcp) {
+        printf("displayd: dcp_init failed\n");
+        return -1;
+    }
+    printf("displayd: dcp_init ok\n");
+
+    int ret;
+
+    g_iboot = dcp_ib_init(g_dcp);
+    if (!g_iboot) {
+        printf("displayd: dcp_ib_init failed\n");
+        return -1;
+    }
+    printf("displayd: iboot interface ok\n");
+    /* firmware services need a short settle window after iboot EPIC start;
+     * the old slow framebuffer console used to provide this accidentally. */
+    mdelay(200);
+
+    if ((ret = dcp_ib_set_power(g_iboot, true)) < 0) {
+        printf("displayd: set_power(true) failed %d\n", ret);
+        return -1;
+    }
+    mdelay(100);
+
+    ret = dcp_connect_dptx(g_dcp);
+    if (ret < 0) {
+        printf("displayd: dcp_connect_dptx failed %d\n", ret);
+        return -1;
+    }
+    printf("displayd: dptx connected\n");
+
+    int timing_cnt = 0, color_cnt = 0, hpd = 0;
+    int pd_hpd_pulsed = 0;
+    for (int i = 0; i < 100; i++) {
+        if (dcp_work(g_dcp) < 0) {
+            printf("displayd: dcp_work failed during HPD wait\n");
+            return -1;
+        }
+        if (cfg->pd_port > 0 && !pd_hpd_pulsed) {
+            bsp_usbpd_port_t ps;
+            if (bsp_usbpd_probe(cfg->pd_port, &ps) == 0 && ps.ok &&
+                    ((ps.dp_status_rx & (1u << 7)) ||
+                     (ps.data_status & BSP_USBPD_DATA_HPD_LEVEL))) {
+                printf("displayd: PD HPD high observed\n");
+                pd_hpd_pulsed = 1;
+            }
+        }
+        hpd = dcp_ib_get_hpd(g_iboot, &timing_cnt, &color_cnt);
+        if (hpd < 0) {
+            printf("displayd: get_hpd failed %d\n", hpd);
+            return -1;
+        }
+        if (hpd && timing_cnt > 0 && color_cnt > 0)
+            break;
+        usleep(100 * 1000);
+    }
+    printf("displayd: hpd=%d timing=%d color=%d\n", hpd, timing_cnt, color_cnt);
+    if (!hpd || timing_cnt <= 0 || color_cnt <= 0) {
+        printf("displayd: no connected display/modes\n");
+        return -1;
+    }
+
+    g_ext_pd_port = cfg->pd_port > 0 ? (u32)cfg->pd_port : 0;
+    g_ext_hpd_state = 1;
+    return displayd_program_mode(timing_cnt, color_cnt);
+}
+
+static void displayd_cleanup_failed(void) {
+    g_fb_dva = 0;
+    g_fb_map_pa = 0;
+    g_fb_map_size = 0;
+    if (g_iboot) {
+        (void)dcp_ib_shutdown(g_iboot);
+        g_iboot = NULL;
+    }
+    if (g_dcp) {
+        (void)dcp_shutdown(g_dcp, false);
+        g_dcp = NULL;
+    }
+}
+
+static void displayd_note_path(const char* name) {
+    int fd = open("/tmp/displayd.path", O_WRONLY | O_CREAT | O_TRUNC);
+    if (fd >= 0) {
+        (void)write(fd, name, strlen(name));
+        (void)write(fd, "\n", 1);
+        close(fd);
+    }
+}
+
+static int displayd_try_ext(const display_config_t* cfg, const char* path) {
+    printf("displayd: trying %s\n", path);
+    if (displayd_try_bringup(cfg) == 0) {
+        displayd_note_path(path);
+        return 0;
+    }
+    displayd_cleanup_failed();
+    return -1;
+}
+
+static int displayd_bringup(void) {
+    static const display_config_t cfg_primary = {
+        .dcp = "/arm-io/dcp",
+        .dcp_dart = "/arm-io/dart-dcp",
+        .disp_dart = "/arm-io/dart-disp0",
+        .dptx_phy = "/arm-io/dptx-phy",
+        .dp2hdmi_gpio = "/arm-io/dp2hdmi-gpio0",
+        .pmgr_dev = "DISP0_CPU0",
+        .dcp_alias = "dcp",
+        .dcp_index = 0,
+        .num_dptxports = 2,
+        .die = 0,
+        .dpxbar_base = 0,
+        .dpxbar_state = -1,
+        .pd_port = -1,
+    };
+    /* J773g: display-port-3 (ATC3) uses dcpext0 (dcp@286e00000) + selector 2;
+     * display-port-1 (ATC1) uses dcpext1 (dcp@48ae00000) + selector 4. */
+    static const display_config_t cfg_ext0 = {
+        .dcp = "/arm-io/dcpext0",
+        .dcp_dart = "/arm-io/dart-dcpext0",
+        .disp_dart = "/arm-io/dart-dispext0",
+        .dptx_phy = "/arm-io/atc-phy3",
+        .dp2hdmi_gpio = "/arm-io/dp2hdmi-gpio0",
+        .pmgr_dev = "DISPEXT0_CPU0",
+        .dcp_alias = "dcpext0",
+        .dcp_index = 1,
+        .num_dptxports = 2,
+        .die = 0,
+        .dpxbar_base = 0x41b04c000ULL,
+        .dpxbar_state = 2,
+        .pd_port = 2,
+    };
+    static const display_config_t cfg_ext1 = {
+        .dcp = "/arm-io/dcpext1",
+        .dcp_dart = "/arm-io/dart-dcpext1",
+        .disp_dart = "/arm-io/dart-dispext1",
+        .dptx_phy = "/arm-io/atc-phy1",
+        .dp2hdmi_gpio = "/arm-io/dp2hdmi-gpio0",
+        .pmgr_dev = "DISPEXT1_CPU0",
+        .dcp_alias = "dcpext1",
+        .dcp_index = 2,
+        .num_dptxports = 2,
+        .die = 0,
+        .dpxbar_base = 0x40b04c000ULL,
+        .dpxbar_state = 4,
+        .pd_port = 1,
+    };
+
+    printf("displayd: start (user-space DCP HDMI/USB-C DP bring-up)\n");
+    int right_flip = 0, right_pin = 0, right_hpd = 0, right_att = 0;
+    int left_flip = 0, left_pin = 0, left_hpd = 0, left_att = 0;
+    int have_right_dp = bsp_usbpd_dp_info(2, &right_flip, &right_pin,
+            &right_hpd, &right_att) == 0;
+    int have_left_dp = !have_right_dp && bsp_usbpd_dp_info(1, &left_flip, &left_pin,
+            &left_hpd, &left_att) == 0;
+    printf("displayd: USB-C DP right=%d(att=%d pin=%d flip=%d hpd=%d) "
+            "left=%d(att=%d pin=%d flip=%d hpd=%d)\n",
+            have_right_dp, right_att, right_pin, right_flip, right_hpd,
+            have_left_dp, left_att, left_pin, left_flip, left_hpd);
+
+    if (have_right_dp && displayd_try_ext(&cfg_ext0, "dcpext0/ATC3") == 0)
+        return 0;
+    if (have_left_dp && displayd_try_ext(&cfg_ext1, "dcpext1/ATC1") == 0)
+        return 0;
+
+    if (displayd_try_bringup(&cfg_primary) == 0) {
+        displayd_note_path("primary");
+        return 0;
+    }
+    displayd_cleanup_failed();
+
+    if ((right_att || left_att) && !have_right_dp && !have_left_dp) {
+        if (right_att && displayd_try_ext(&cfg_ext0, "dcpext0/ATC3") == 0)
+            return 0;
+        if (left_att && displayd_try_ext(&cfg_ext1, "dcpext1/ATC1") == 0)
+            return 0;
+    }
+    return -1;
+}
+
+static uint32_t fb_flush_rect(const disp_info_t* fbinfo, const graph_t* g,
+        const grect_t* r) {
+    if (!fbinfo || !g || !g->buffer || !r || fbinfo->pointer == 0)
+        return 0;
+    if (r->w <= 0 || r->h <= 0)
+        return 0;
+    int32_t x0 = r->x < 0 ? 0 : r->x;
+    int32_t y0 = r->y < 0 ? 0 : r->y;
+    int32_t x1 = r->x + r->w;
+    int32_t y1 = r->y + r->h;
+    if (x1 > (int32_t)g->w) x1 = g->w;
+    if (y1 > (int32_t)g->h) y1 = g->h;
+    if (x1 > (int32_t)fbinfo->width) x1 = (int32_t)fbinfo->width;
+    if (y1 > (int32_t)fbinfo->height) y1 = (int32_t)fbinfo->height;
+    if (x0 >= x1 || y0 >= y1)
+        return 0;
+
+    uint32_t pitch_px = fbinfo->pitch / 4u;
+    volatile uint32_t* dst = (volatile uint32_t*)(uintptr_t)fbinfo->pointer;
+    const uint32_t* src = g->buffer;
+    for (int32_t y = y0; y < y1; y++) {
+        const uint32_t* s = src + (uint32_t)y * g->w;
+        volatile uint32_t* d = dst + (uint32_t)y * pitch_px;
+        for (int32_t x = x0; x < x1; x++) {
+            uint32_t c = s[x];
+            /* graph pixels are 0xAARRGGBB (memory B,G,R,A); DCP FMT_w30r is
+             * little-endian XRGB2101010: R=[29:20], G=[19:10], B=[9:0]. */
+            d[x] = ((c & 0x00ff0000u) << 6) |
+                   ((c & 0x0000ff00u) << 4) |
+                   ((c & 0xffu) << 2);
+        }
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+    return (uint32_t)(x1 - x0) * (uint32_t)(y1 - y0) * 4u;
+}
+
+static uint32_t fb_flush(const disp_info_t* fbinfo, const graph_t* g) {
+    if (!g)
+        return 0;
+    grect_t r = { 0, 0, g->w, g->h };
+    return fb_flush_rect(fbinfo, g, &r);
+}
+
+static disp_info_t* fb_get_info(void) {
+    return &_fb_info;
+}
+
+static void displayd_ext_reconnect(void) {
+    if (!g_dcp || !g_iboot)
+        return;
+    int timing_cnt = 0, color_cnt = 0, hpd = 0;
+    for (int i = 0; i < 50; i++) {
+        if (dcp_work(g_dcp) < 0)
+            return;
+        hpd = dcp_ib_get_hpd(g_iboot, &timing_cnt, &color_cnt);
+        if (hpd < 0)
+            return;
+        if (hpd && timing_cnt > 0 && color_cnt > 0)
+            break;
+        usleep(100 * 1000);
+    }
+    if (!hpd || timing_cnt <= 0 || color_cnt <= 0) {
+        printf("displayd: DP reconnect wait failed hpd=%d timing=%d color=%d\n",
+                hpd, timing_cnt, color_cnt);
+        return;
+    }
+    printf("displayd: DP reconnect programming mode\\n");
+    (void)displayd_program_mode(timing_cnt, color_cnt);
+}
+
+static int dp_audio_dev_cntl(int cmd, proto_t* in, proto_t* out) {
+    switch (cmd) {
+    case DP_AUDIO_CMD_OPEN: {
+        if (g_dp_audio_on) {
+            if (out)
+                PF->addi(out, DP_AUDIO_PERIOD_BYTES);
+            return 0;
+        }
+        if (!g_dcp || sio_probe() != 0)
+            return -1;
+        pthread_mutex_lock(&g_dcp_io_lock);
+        int orc = 0;
+        if (dcp_audio_probe(g_dcp) != 0) {
+            orc = -1;
+        } else if (dcp_audio_stream_open_prepare(g_dcp) != 0) {
+            orc = -1;
+        } else if (sio_dp_open(0x66) != 0) {
+            dcp_audio_stream_stop(g_dcp);
+            orc = -1;
+        } else if (dcp_audio_stream_start(g_dcp) != 0) {
+            sio_dp_stop();
+            dcp_audio_stream_stop(g_dcp);
+            orc = -1;
+        }
+        pthread_mutex_unlock(&g_dcp_io_lock);
+        if (orc != 0)
+            return -1;
+        g_dp_audio_on = 1;
+        printf("displayd: DP audio stream open period=%u\n", DP_AUDIO_PERIOD_BYTES);
+        if (out)
+            PF->addi(out, DP_AUDIO_PERIOD_BYTES);
+        return 0;
+    }
+    case DP_AUDIO_CMD_WRITE: {
+        if (!g_dp_audio_on || !in)
+            return -1;
+        static u8 scratch[16384];
+        int len = (int)in->size;
+        if (len <= 0)
+            return 0;
+        if (len > (int)sizeof(scratch))
+            len = (int)sizeof(scratch);
+        len -= len & 3;
+        if (len <= 0)
+            return 0;
+        proto_read_to(in, scratch, len);
+        int wr = sio_dp_write(scratch, (unsigned)len);
+        if (out)
+            PF->addi(out, wr);
+        return 0;
+    }
+    case DP_AUDIO_CMD_STATUS:
+        if (out)
+            PF->addi(out, g_dp_audio_on ? sio_dp_pending() : -1);
+        return 0;
+    case DP_AUDIO_CMD_ACIO_FORCE: {
+        if (!in)
+            return -1;
+        int port = proto_read_int(in);
+        int usb4 = proto_read_int(in);
+        if (port < 0 || port >= BSP_USBPD_PORTS)
+            return -1;
+        int atc_idx = port == 0 ? 0 : (port == 1 ? 1 : 3);
+        int arc = atc_usb4_init_idx(atc_idx, usb4);
+        int src = -1;
+        int trc = -1;
+        struct bsp_acio_topology topo;
+        memset(&topo, 0, sizeof(topo));
+        if (arc == 0) {
+            src = bsp_acio_start_forced(port, 1, 1);
+            printf("displayd: forced ACIO port=%d usb4=%d start rc=%d\n",
+                    port, usb4, src);
+            if (src == 0) {
+                g_usb4_started[port] = 1;
+                trc = bsp_acio_scan_topology(port, &topo);
+                printf("displayd: forced ACIO port=%d topology rc=%d "
+                        "vid=%04x did=%04x ports=%u routers=%u\n",
+                        port, trc, topo.root.vendor_id, topo.root.device_id,
+                        topo.port_count, topo.router_count);
+            }
+        } else {
+            printf("displayd: atc_usb4_init_idx(%d,%d) rc=%d\n",
+                    atc_idx, usb4, arc);
+        }
+        if (out) {
+            PF->addi(out, arc);
+            PF->addi(out, src);
+            PF->addi(out, trc);
+            PF->addi(out, topo.root.vendor_id);
+            PF->addi(out, topo.root.device_id);
+            PF->addi(out, topo.root.max_port);
+            PF->addi(out, topo.root.upstream_port);
+            PF->addi(out, topo.root.tb_version);
+            PF->addi(out, (int32_t)topo.root.route);
+            PF->addi(out, topo.port_count);
+            PF->addi(out, topo.router_count);
+        }
+        return 0;
+    }
+    case DP_AUDIO_CMD_STOP:
+        if (g_dp_audio_on) {
+            pthread_mutex_lock(&g_dcp_io_lock);
+            sio_dp_stop();
+            dcp_audio_stream_stop(g_dcp);
+            pthread_mutex_unlock(&g_dcp_io_lock);
+            g_dp_audio_on = 0;
+            printf("displayd: DP audio stream closed\n");
+        }
+        return 0;
+    default:
+        return -1;
+    }
+}
+
+static void* dcp_work_thread(void* arg) {
+    (void)arg;
+    int last_err = 0;
+    int hpd_polls = 0;
+    for (;;) {
+        if (g_dcp && g_iboot) {
+            pthread_mutex_lock(&g_dcp_io_lock);
+            int wr = dcp_work(g_dcp);
+            pthread_mutex_unlock(&g_dcp_io_lock);
+            if (wr < 0 && last_err == 0)
+                printf("displayd: dcp_work error %d\n", wr);
+            last_err = wr;
+        }
+        if (++hpd_polls >= 50) {
+            hpd_polls = 0;
+            if (g_ext_pd_port > 0 && g_iboot) {
+                bsp_usbpd_port_t ps;
+                memset(&ps, 0, sizeof(ps));
+                if (bsp_usbpd_probe((int)g_ext_pd_port, &ps) == 0 && ps.ok) {
+                    int connected = (ps.status & BSP_USBPD_STATUS_PLUG) &&
+                            (ps.data_status & BSP_USBPD_DATA_DP);
+                    int hpd = (connected &&
+                            ((ps.dp_status_rx & (1u << 7)) ||
+                             (ps.data_status & BSP_USBPD_DATA_HPD_LEVEL))) ? 1 : 0;
+                    if (g_ext_hpd_state < 0) {
+                        g_ext_hpd_state = hpd;
+                    } else if (hpd != g_ext_hpd_state) {
+                        printf("displayd: PD HPD %d -> %d\n", g_ext_hpd_state, hpd);
+                        g_ext_hpd_state = hpd;
+                        if (hpd)
+                            displayd_ext_reconnect();
+                    }
+                }
+            }
+            for (int p = 0; p < BSP_USBPD_PORTS; p++) {
+                if ((u32)p == g_ext_pd_port)
+                    continue;
+                bsp_usbpd_port_t ps;
+                memset(&ps, 0, sizeof(ps));
+                if (bsp_usbpd_probe(p, &ps) != 0 || !ps.ok)
+                    continue;
+                int is_tbt = (ps.data_status & BSP_USBPD_DATA_TBT) != 0;
+                int is_usb4 = !is_tbt &&
+                        (ps.data_status & BSP_USBPD_DATA_USB4) != 0;
+                if (g_usb4_started[p]) {
+                    if (!is_usb4 && !is_tbt) {
+                        printf("displayd: port %d USB4/TB detached\n", p);
+                        (void)bsp_acio_stop(p);
+                        g_usb4_started[p] = 0;
+                    } else {
+                        (void)bsp_acio_poll_hotplug(p);
+                    }
+                    continue;
+                }
+                if (is_usb4 || is_tbt) {
+                    int atc_idx = p == 0 ? 0 : (p == 1 ? 1 : 3);
+                    printf("displayd: port %d %s mode, init ATCPHY\n",
+                            p, is_usb4 ? "USB4" : "TBT");
+                    if (atc_usb4_init_idx(atc_idx, is_usb4) == 0) {
+                        int rr = bsp_acio_start(p, 1);
+                        printf("displayd: port %d ACIO start rc=%d\n", p, rr);
+                        if (rr == 0)
+                            g_usb4_started[p] = 1;
+                    }
+                }
+            }
+        }
+        if (g_dp_audio_on)
+            sio_dp_service();
+        usleep(10000);
+    }
+    return NULL;
+}
+
+static int fb_hw_init(uint32_t w, uint32_t h, uint32_t dep) {
+    (void)w; (void)h; (void)dep;
+    if (_fb_info.width != 0)
+        return 0;
+    int r = displayd_bringup();
+    if (r < 0) {
+        printf("displayd: bringup failed %d (WD1 guard left armed)\n", r);
+        return -1;
+    }
+    int fd = open("/tmp/display_ok", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+        (void)write(fd, "1\n", 2);
+        close(fd);
+    }
+    if (!_dcp_thread_started) {
+        if (pthread_create(&_dcp_tid, NULL, dcp_work_thread, NULL) == 0) {
+            pthread_detach(_dcp_tid);
+            _dcp_thread_started = 1;
+        }
+    }
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    (void)argc; (void)argv;
+    int lfd = open("/tmp/displayd.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (lfd >= 0) {
+        dup2(lfd, 1);
+        dup2(lfd, 2);
+        if (lfd > 2)
+            close(lfd);
+        setvbuf(stdout, NULL, _IONBF, 0);
+        setvbuf(stderr, NULL, _IONBF, 0);
+    }
+    printf("displayd: main-enter\n");
+    sys_info_t si;
+    int sire = sys_get_sys_info(&si);
+    if (sire != 0) {
+        printf("displayd: sysinfo failed %d\n", sire);
+        return 0;
+    }
+    const apple_m4_platform_data_t* pd =
+        (const apple_m4_platform_data_t*)si.platform_data;
+    if (pd == NULL || pd->fb.phy_base == 0) {
+        printf("displayd: no GOP/real display (QEMU), skipping\n");
+        return 0;
+    }
+    printf("displayd: real display fb=0x%lx %ux%u\n",
+            pd->fb.phy_base, pd->fb.width, pd->fb.height);
+    fb_fw_phys = pd->fb.phy_base;
+    fb_fw_size = pd->fb.size;
+    if (!fb_fw_size)
+        fb_fw_size = (u64)pd->fb.pitch * pd->fb.height;
+    if (fb_fw_size < 0x4000)
+        fb_fw_size = 0x4000;
+    fb_phys = fb_fw_phys;
+    fb_size = fb_fw_size;
+
+    displayd_t fbd;
+    memset(&fbd, 0, sizeof(fbd));
+    fbd.flush = fb_flush;
+    fbd.init = fb_hw_init;
+    fbd.get_info = fb_get_info;
+    fbd.splash = NULL;
+    fbdisplayd_set_flush_rect(fb_flush_rect);
+    fbdisplayd_set_dev_cntl(dp_audio_dev_cntl);
+    int r = fbdisplayd_run(&fbd, "/dev/disp0", 1280, 720, "", 0);
+    if (r < 0)
+        printf("displayd: fbdisplayd_run failed %d\n", r);
+    return r;
+}
