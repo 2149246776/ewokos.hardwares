@@ -317,7 +317,17 @@ static void link_monitor(void) {
         wcn_log("link-lost reason=%s sta_failed=%u wmi=%u dp=%u\n",
                  wcn_sta_failed() ? "sta" : !wcn_wmi_ready() ? "wmi" : "dp",
                  wcn_sta_failed(), wcn_wmi_ready(), wcn_dp_ready());
-        link_backoff();
+        if (wcn_sta_failed() && wcn_wmi_ready() && wcn_dp_ready()) {
+            /* Station-level TX wedge with a healthy control plane: the fix is a
+             * firmware reload, not a wait. Restart immediately and clear the
+             * escalation so the stale-session re-auth retry that follows a
+             * reload is not penalised with a doubled backoff. Control-plane
+             * death (wmi/dp) still uses the escalating backoff below. */
+            ctl.backoff = 0;
+            link_restart(0);
+        } else {
+            link_backoff();
+        }
     }
 }
 
