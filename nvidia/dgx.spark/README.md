@@ -43,7 +43,8 @@ but not yet re-verified on hardware; **n/a** = not present on this board.
 | Fan control | n/a | no OS-visible fan/PWM interface; firmware-controlled |
 
 Known gaps and evidence: `docs/debug-notes.{md,zh.md}`.  The wired NIC blocker
-requires a physical power cycle to re-probe.  Detailed measurements and
+requires a physical power cycle to re-probe.  Secure Boot: the development
+bundle is unsigned and must be signed with platform keys for verified boot.  Detailed measurements and
 conditions: `docs/benchmark/dgx-spark-step-by-step.{md,zh.md}`.
 
 ## 2. Build / 编译方法
@@ -124,8 +125,9 @@ the loader.
   media or reinstall/removal of `<esp>/EFI/ewokos`.  The RAMFS is ephemeral:
   updates replace the bundle on the ESP without touching a persistent root
   partition.
-- The debug bundle is unsigned; disable Secure Boot in firmware for this
-  image, or sign it with the board firmware keys before enabling verification.
+- The generated `BOOTAA64.EFI` is an unsigned development image; sign it
+  with the platform Secure Boot keys before booting with firmware verification
+  enabled.  Firmware verification is not disabled by this bundle.
 
 **Persistent logs:**
 
