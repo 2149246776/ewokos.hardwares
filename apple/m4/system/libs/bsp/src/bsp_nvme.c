@@ -180,6 +180,9 @@ static u8 _iocq_phase = 1;
 static u16 _cid;
 static u32 _block_size = 512;
 static u64 _block_count;
+/* MDTS in 4 KiB (CAP.MPSMIN) units, from identify controller byte 77.
+ * ANS2 rejects single commands larger than this (1 MiB on M4). */
+static u32 _mdts_pages;
 static int _opened;
 static int _failed;
 static pthread_mutex_t _lock = PTHREAD_MUTEX_INITIALIZER;
@@ -554,6 +557,9 @@ int bsp_nvme_init(void) {
         goto fail;
     }
     nvme_power_init(id);
+    _mdts_pages = id[77];
+    if (_mdts_pages == 0) /* unreported: fall back to the proven chunk */
+        _mdts_pages = NVME_CHUNK / NVME_PAGE;
     if (nvme_identify(1, NVME_IDENTIFY_NS, id, sizeof(id)) != 0) {
         _last_stage = 10;
         goto fail;
@@ -575,8 +581,9 @@ int bsp_nvme_init(void) {
     }
     _opened = 1;
     _last_stage = 0;
-    klog("nvme: ready nsze=%llu bs=%u\n",
-            (unsigned long long)_block_count, _block_size);
+    klog("nvme: ready nsze=%llu bs=%u mdts=%uK\n",
+            (unsigned long long)_block_count, _block_size,
+            _mdts_pages * (NVME_PAGE / 1024u));
     pthread_mutex_unlock(&_lock);
     return 0;
 fail:
@@ -898,7 +905,12 @@ static int nvme_rw_phys(u64 lba, uint64_t buf_phys, u32 count, bool write) {
         return -1;
     if (_block_size == 0)
         return -1;
-    u32 max_blocks = (NVME_PRP_MAX_PAGES * NVME_PAGE) / _block_size;
+    /* Each command must fit MDTS and a single un-chained PRP list page
+     * (PRP1 + 512 list entries); larger runs are split like nvme_rw(). */
+    u32 max_blocks = (_mdts_pages * NVME_PAGE) / _block_size;
+    u32 prp_limit = ((NVME_PAGE / sizeof(u64) + 1u) * NVME_PAGE) / _block_size;
+    if (max_blocks == 0 || max_blocks > prp_limit)
+        max_blocks = prp_limit;
     if (max_blocks == 0)
         return -1;
     if (max_blocks > 65536u)
