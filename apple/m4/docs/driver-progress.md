@@ -5,7 +5,7 @@
 | 子系统 | 已验证能力 | 代码位置 | 待完成/备注 |
 |---|---|---|---|
 | 内核 / SMP | 10 核 SMP（4× P-core + 6× E-core），16K 页表，UEFI 内存图，AICv3 中断控制器，ARM generic timer FIQ，高址 DRAM 直接映射，WD1 看门狗复位 | `kernel/` | 深睡眠/休眠未纳入基线 |
-| EFI / 引导 | UEFI 启动器加载 32 MiB 级内核与 16 MiB bootstrap rootfs，request 一次性标记与 77 秒 WD1 守卫；bootstrap 挂载 NVMe ext3 后 `switchroot` 持久根；桌面就绪后自动回写 request | `efi/`、`system/etc/basic/init.ramfs.rd`、`system/etc/xwin/init.rd` | 需保留原 ESP 回退入口用于切回 macOS |
+| EFI / 引导 | UEFI 启动器加载 32 MiB 级内核与 16 MiB bootstrap rootfs，request 一次性标记与 77 秒 WD1 守卫；bootstrap 挂载 NVMe ext3 后 `switchroot` 持久根；每次启动前在 macOS/维护环境写入 request | `efi/`、`system/etc/basic/init.ramfs.rd`、`system/etc/xwin/init.rd` | 需保留原 ESP 回退入口用于切回 macOS |
 | NVMe / 存储 | ANS2 控制器初始化，DMA 零拷贝与 scatter-gather（PRP1/PRP2/PRP-list，4 KiB 页，跨 8 MiB 分块），ext3 读取与持久 rootfs 挂载，Flush/Shutdown，SMART/Health 只读查询 | `system/libs/bsp/bsp_nvme*`、`system/drivers/sdfsd`（共享） | ANS2 Identify 仅报告单电源状态（无 APST/额外睡眠状态）；吞吐/多队列深度优化未完成 |
 | 显示（DCP / HDMI / DP） | DCP RTKit 启动，HDMI 与 Type-C DP 输出，Back-right Type-C DP 原生 5120x2160@60 HBR3 8100 Mb/s，Back-left 路由；HiDPI 桌面（scale 2.0）、5120 宽状态栏与窗口合成；运行期 mode/surface 重编程 | `system/drivers/displayd/`、`system/libs/bsp/`、`system/etc/x/x.json` | 仅做单显示器基线验证；多显示器热插拔/DP MST 未验证 |
 | GPU / AGX | Apple9 计算队列（SGX/ASC RTKit、UAT VM、固件事件环排空），2D fill/blit/blend/scale 与 ARGB→w30r 扫描转换，portableGL 3D 管线（color/lit/tex/texcol/inst、clear2、深度锁、缓存 staging），全屏 compute 应用 | `system/libs/agx/`、`system/libs/bsp/bsp_g2d.c`、`system/libs/bsp/bsp_g3d.c`、`system/libs/m4pglc/` | 软件兼容性边界：部分 portableGL 组合仍走 CPU 解释器；更复杂 mesh/多 lane 光栅优化可继续推进 |

@@ -193,18 +193,6 @@ static int power_pmu_map(void) {
     return 0;
 }
 
-static void power_pmu_probe_readonly(void) {
-    if (power_pmu_map() != 0) {
-        slog("powerd: SPMI PMU map failed\n");
-        return;
-    }
-    uint8_t boot_stage = 0, shutdown_flag = 0;
-    int r1 = power_spmi_read8(PMU_BOOT_STAGE, &boot_stage);
-    int r2 = power_spmi_read8(PMU_SHUTDOWN_FLAG, &shutdown_flag);
-    slog("powerd: SPMI PMU boot_stage=%d/0x%02x shutdown_flag=%d/0x%02x\n",
-            r1, boot_stage, r2, shutdown_flag);
-}
-
 enum { SMC_UNIT_RAW, SMC_UNIT_TEMP, SMC_UNIT_RPM, SMC_UNIT_WATT,
         SMC_UNIT_VOLT, SMC_UNIT_AMP };
 static const struct {
@@ -262,20 +250,6 @@ static smc_dev_t* power_smc_get(void) {
     if (_smc_handle == NULL)
         _smc_handle = smc_init();
     return _smc_handle;
-}
-
-static void power_smc_probe_readonly(void) {
-    smc_dev_t* smc = power_smc_get();
-    if (smc == NULL) {
-        slog("powerd: SMC init failed for probe\n");
-        return;
-    }
-    for (unsigned i = 0; i < sizeof(_smc_sensor_keys) /
-            sizeof(_smc_sensor_keys[0]); i++) {
-        uint32_t v = 0;
-        int r = smc_read_u32(smc, _smc_sensor_keys[i].key, &v);
-        slog("powerd: SMC %s=%d/0x%08x\n", _smc_sensor_keys[i].name, r, v);
-    }
 }
 
 static char* power_smc_sensors(void) {
@@ -350,41 +324,20 @@ static void power_wdt_guard_start(void) {
     slog("apple-m4 powerd: WD1 guard mapped, waiting for display ready\n");
 }
 
-#define POWER_WDT_KEEPALIVE_S 120
-
 static volatile int _reboot_pending;
 
 static int power_loop_step(vdevice_t* dev, void* p) {
-    static int kept_s = 0;
     (void)dev; (void)p;
     /* Only take over the loader's one-shot WD1 guard after displayd has
      * actually completed bring-up.  A black screen or a wedged displayd
-     * must leave the 77s loader guard armed so the machine resets to Linux.
-     * During bring-up also cap keepalive so an unverified display cannot
-     * keep the machine away from Linux indefinitely. */
+     * leaves the 77s loader guard armed so the machine resets back to the
+     * fallback boot path. */
     if (_reboot_pending) {
         proc_block_timeout(0, 1000000);
         return 0;
     }
-    int boot_default = access("/tmp/boot_default", F_OK) == 0;
-    if (kept_s < POWER_WDT_KEEPALIVE_S || boot_default) {
-        if (access("/tmp/display_ok", F_OK) == 0) {
-            power_wdt_guard_ping();
-            if (!boot_default) {
-                kept_s++;
-                if (kept_s == POWER_WDT_KEEPALIVE_S)
-                    slog("powerd: WD1 keepalive limit %ds reached, auto-reset re-armed\n",
-                            POWER_WDT_KEEPALIVE_S);
-            }
-        }
-    }
-    /* Remote keepalive token: each consumed token buys one WD1 ping.  The
-     * local host periodically refreshes /tmp/wd_ping over SSH; if it stops,
-     * tokens stop and WD1 resets back to Linux within the 77s guard window. */
-    if (access("/tmp/wd_ping", F_OK) == 0) {
-        if (unlink("/tmp/wd_ping") == 0)
-            power_wdt_guard_ping();
-    }
+    if (access("/tmp/display_ok", F_OK) == 0)
+        power_wdt_guard_ping();
     proc_block_timeout(0, 1000000); /* 1s; WD1 guard window is 77s */
     return 0;
 }
@@ -458,10 +411,6 @@ int main(int argc, char** argv) {
     vdevice_t dev;
     slog("apple-m4 powerd: minimal daemon on %s (wd1 reboot)\n", mnt_point);
     power_wdt_guard_start();
-    if (!power_is_qemu_variant()) {
-        power_pmu_probe_readonly();
-        power_smc_probe_readonly();
-    }
     memset(&dev, 0, sizeof(dev));
     strcpy(dev.desc, "powerd");
     dev.read = power_read;

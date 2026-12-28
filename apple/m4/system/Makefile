@@ -44,7 +44,6 @@ basic_sys: kernel_heads ewok_heads platform_headers
 	$(MAKE) -C $(SYS_ROOT_DIR)/gui/drivers/hid_moused
 	$(MAKE) -C $(SYS_ROOT_DIR)/gui/drivers/btd BSP_LFLAGS=-lbsp
 	$(MAKE) -C drivers
-	$(MAKE) -C bin
 	$(MAKE) -C $(SYS_ROOT_DIR)/network HW=$(HW) ARCH=$(ARCH)
 	$(MAKE) -C $(EWOKOS_ROOT_DIR)/projects/kllm HW=$(HW) ARCH=$(ARCH)
 	@mkdir -p ${TARGET_DIR}/etc

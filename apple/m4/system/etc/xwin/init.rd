@@ -2,6 +2,9 @@
 # The boot RAMFS profile has already started timerd, ramfsd, ttyd and
 # sessiond; this profile starts all persistent-root services and the UI
 # after switchroot.
+# The boot RAMFS /tmp mount is detached by switchroot; remount a fresh tmpfs
+# on the persistent rootfs /tmp so locks/logs never leak across boots.
+@/bin/ipcserv /drivers/ramfsd /tmp
 @/bin/ipcserv /drivers/piped /dev/pipe0
 @/bin/ipcserv /drivers/nulld /dev/null
 @/bin/ipcserv /drivers/logd -k /dev/log
@@ -34,9 +37,6 @@
 @/bin/bgrun /sbin/x/xim_none /dev/keyb0
 @/bin/bgrun /sbin/x/xim_none /dev/keyb1
 @/bin/bgrun /bin/x/xsession misa
-# Re-arm the EFI one-shot request once the desktop is live, so the next reset
-# returns to EwokOS.  "m4bootarm clear" releases it for the next boot.
-@/bin/bgrun /bin/m4bootarm
 # Keep the persistent init alive; sleep() uses a 32-bit microsecond argument.
 /bin/sleep 3600
 /bin/sleep 3600

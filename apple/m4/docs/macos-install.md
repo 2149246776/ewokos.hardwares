@@ -79,8 +79,6 @@ e2fsck -f -n "$IMG"
 ```bash
 debugfs -R 'stat /tmp' "$IMG"
 # 期望 Mode: 01777，User/Group: 0/0
-debugfs -R 'stat /bin/m4bootarm' "$IMG"
-# 期望 Type: regular，Mode: 0755，User/Group: 0/0
 dumpe2fs -h "$IMG" | grep 'Filesystem features'
 ```
 
@@ -149,19 +147,10 @@ diskutil unmount "$ESP"
 1. 保持显示器/键盘连接，正常重启目标机。
 2. 固件加载 `BOOTAA64.EFI`，消费 request 后进入 EwokOS，bootstrap 挂载 NVMe ext3 rootfs 并启动持久桌面。
 3. 首次启动若在显示就绪前失败，77 秒 WD1 守卫会整机复位；此时 request 已清空，会回到回退启动路径。修复 rootfs/ESP 后从 macOS 重新写入 `request=ewokos`。
-4. 桌面成功后 `m4bootarm` 会在后台重新写入 `request=ewokos\n` 并生成 `/tmp/boot_default`，下一次复位仍进入 EwokOS；`powerd` 持续喂 WD1。
+4. 本次启动消费 request 后标记保持 `cleared\n`；需要再次启动 EwokOS 时从 macOS 重新写入。
 5. 可在 EwokOS 终端执行 `/bin/uname -a` 验证系统标识，`/bin/ps` 确认桌面相关服务存活。
 
 ## 7. 切回 macOS / 恢复
-
-- 在 EwokOS 内切回其他启动路径：
-
-  ```sh
-  /bin/m4bootarm clear
-  /bin/reboot
-  ```
-
-  该命令把 ESP request 写为 `cleared\n`，并停止后续自动重新标记；随后重启由固件/回退启动路径决定，可在启动选择器中选 macOS。
 
 - 在 macOS 上重新启用 EwokOS：挂载 ESP 后重新执行
 
