@@ -1529,8 +1529,8 @@ static int32_t g2d_blt_common(uint32_t* argb_src, ewokos_addr_t src_phy,
 	if(sw != dw || sh != dh) {
 		/* Q15 nearest-neighbour scale with source crop in src_base and
 		   destination offset dx/dy; alpha path fuses global alpha blend.
-		   Scaled blits use the shared x*sw/dw mapping (arch_g2d_blt /
-		   g2dtest blit_scale_data), unlike scale_to's corner-preserving map. */
+		   Scaled blits use the shared x*sw/dw mapping, unlike scale_to's
+		   corner-preserving map. */
 		uint32_t pu = (dw > 0) ? (uint32_t)((((uint64_t)sw << 15) + dw - 1) / dw) : 0u;
 		uint32_t pv = (dh > 0) ? (uint32_t)((((uint64_t)sh << 15) + dh - 1) / dh) : 0u;
 		uint32_t ga = (alpha == 0xffu) ? 256u : (uint32_t)alpha;

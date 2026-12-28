@@ -8,5 +8,4 @@
 /efi/*.BIN
 /efi/*.IMG
 /efi/build/
-/efi/qemu/
 /system/build_aarch64/

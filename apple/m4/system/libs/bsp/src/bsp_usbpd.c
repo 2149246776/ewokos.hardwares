@@ -662,8 +662,8 @@ static int bsp_usbpd_probe_once(int index, bsp_usbpd_port_t* out) {
     return r;
 }
 
-/* usbhostd polls all three PD controllers every second while diagnostic tools
- * (m4avtest, displayd) may probe them concurrently over SPMI. A register
+/* usbhostd polls all three PD controllers every second while displayd and
+ * other clients may probe them concurrently over SPMI. A register
  * selection interleaved by another process can fail a size/read check or return
  * a stale/garbled block; validate obvious invariants and retry the snapshot. */
 int bsp_usbpd_probe(int index, bsp_usbpd_port_t* out) {
