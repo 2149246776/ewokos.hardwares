@@ -47,4 +47,4 @@ mke2fs -t ext3 -b 4096 -I 128 -J size=4 -L ewokos-root ...
 
 ## 基线资源占用
 
-当前基线 rootfs 约 552 个目录项/文件，占用约 44,000 个 4 KiB 块（约 170 MiB 块分配，文件数据约 100 MiB 级），8 GiB 分区中 macOS 可直接创建等尺寸 ext3 镜像写入。bootstrap initramfs 固定为 16 MiB，仅包含启动链最小集合（约 37 个文件）。
+当前基线 rootfs 约 476 个目录项/文件（331 个文件、146 个目录），内容约 58 MiB，8 GiB 分区中 macOS 可直接创建等尺寸 ext3 镜像写入。bootstrap initramfs 固定为 16 MiB，仅包含启动链最小集合（20 个文件）。

@@ -10,8 +10,8 @@
 @/bin/ipcserv /drivers/logd -k /dev/log
 @/bin/ipcserv /drivers/m4/wland /dev/wl0
 @/bin/ipcserv /drivers/netd /dev/net0 /dev/wl0
-# Mount /dev/sound0 before exposing SSH so early sessions and test scripts
-# never race the vdevice mount (m4soundd has no hardware bring-up at start).
+# Mount /dev/sound0 before exposing SSH so early sessions never race the
+# vdevice mount (m4soundd has no hardware bring-up at start).
 @/bin/ipcserv /drivers/m4/m4soundd /dev/sound0
 # Apple AVD hardware video decoder (lazy firmware boot on first open).
 @/bin/ipcserv /drivers/m4/avdd /dev/avd

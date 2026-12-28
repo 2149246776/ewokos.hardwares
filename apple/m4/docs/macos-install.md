@@ -47,7 +47,7 @@ make -C hardwares/apple/m4/efi bundle
 rootfs = nvme
 ```
 
-检查 `/etc/init.ramfs.rd` 为最小 bootstrap，持久服务与 X 桌面在 `system/build_aarch64/etc/init.rd` 中启动。
+检查 `/etc/init.ramfs.rd` 为最小 bootstrap，持久服务与 X 桌面在 `hardwares/apple/m4/system/build_aarch64/etc/init.rd` 中启动。
 
 ## 3. 在 macOS 上制作 8 GiB ext3 rootfs 镜像
 

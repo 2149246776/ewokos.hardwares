@@ -10,6 +10,8 @@ typedef struct dptx_phy dptx_phy_t;
 int dptx_phy_activate(dptx_phy_t *phy);
 int dptx_phy_set_active_lane_count(dptx_phy_t *phy, u32 num_lanes);
 int dptx_phy_set_link_rate(dptx_phy_t *phy, u32 link_rate);
+u32 dptx_phy_get_link_rate_mbps(dptx_phy_t *phy);
+u32 dptx_phy_get_active_lanes(dptx_phy_t *phy);
 
 u32 dptx_phy_dcp_output(dptx_phy_t *phy);
 int dptx_phy_is_atc(dptx_phy_t *phy);

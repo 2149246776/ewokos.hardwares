@@ -2,10 +2,10 @@
 ARCH        = aarch64
 ARCH_VER    = v8
 
-# The machine boots through U-Boot EFI (m1n1 + gravity) -> GRUB -> our
-# BOOTAA64.EFI loader. The loader copies KERNEL.BIN to APPLE_M4_KERNEL_PHYS
-# and jumps to its first byte. .init is linked at the same physical address
-# and the high-half VMA offset follows RAM_BASE (phy_offset).
+# The machine boots through U-Boot EFI (m1n1 + gravity) -> BOOTAA64.EFI.
+# The loader copies KERNEL.BIN to APPLE_M4_KERNEL_PHYS and jumps to its first
+# byte. .init is linked at the same physical address and the high-half VMA
+# offset follows RAM_BASE (phy_offset).
 ifeq ($(TEST_QEMU),1)
 LOAD_ADDRESS = 0x48080000
 RAM_BASE     = 0x40000000

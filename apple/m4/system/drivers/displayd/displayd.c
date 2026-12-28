@@ -90,15 +90,37 @@ static void print_fps(u32 fps) {
     printf("%u.%02u", sec, frac);
 }
 
+static int timing_fits_link(const dcp_timing_mode_t* m) {
+    if (g_ext_pd_port == 0 || !g_dcp || !g_dcp->phy)
+        return 1;
+    u32 rate = dptx_phy_get_link_rate_mbps(g_dcp->phy);
+    u32 lanes = dptx_phy_get_active_lanes(g_dcp->phy);
+    if (!rate || !lanes)
+        return 1;
+    u64 refresh = ((u64)m->fps + 0x8000ULL) >> 16;
+    if (!refresh || !m->width || !m->height ||
+        m->width > 8192 || m->height > 8192)
+        return 0;
+    u64 need = (u64)m->width * m->height * refresh * 24ULL * 112ULL / 100ULL;
+    u64 have = (u64)rate * 1000000ULL * lanes * 8ULL / 10ULL;
+    return need <= have;
+}
+
 static void choose_timing(dcp_timing_mode_t* modes, int cnt,
         dcp_timing_mode_t* best, int verbose) {
     if (verbose) {
+        u32 rate = g_dcp && g_dcp->phy ?
+                dptx_phy_get_link_rate_mbps(g_dcp->phy) : 0;
+        u32 lanes = g_dcp && g_dcp->phy ?
+                dptx_phy_get_active_lanes(g_dcp->phy) : 0;
+        if (g_ext_pd_port > 0)
+            printf("displayd: DP link rate=%u Mbps lanes=%u\n", rate, lanes);
         for (int i = 0; i < cnt; i++) {
             printf("displayd: timing[%d] %ux%u valid=%u fps=",
                     i, modes[i].width, modes[i].height, modes[i].valid);
             print_fps(modes[i].fps);
-            printf(" flags=%02x bytes=%llu\n",
-                    modes[i].pad[0],
+            printf(" flags=%02x fit=%d bytes=%llu\n",
+                    modes[i].pad[0], timing_fits_link(&modes[i]),
                     (unsigned long long)modes[i].width * modes[i].height * 4ULL);
         }
     }
@@ -110,13 +132,17 @@ static void choose_timing(dcp_timing_mode_t* modes, int cnt,
     *best = modes[0];
     for (int i = 1; i < cnt; i++) {
         COMPARE(modes[i].valid, best->valid);
-        /* Exclude only firmware-synthetic standard modes (bit 6).  Sink
-         * EDID timings may carry other flag bits (e.g. ultrawide 5120x1440
-         * with 0x88/0xa0); requiring flags==0 wrongly discarded them and
-         * stretched 16:9 onto a 32:9 panel. */
+        /* Exclude only firmware-synthetic standard modes (bit 6). Sink EDID
+         * timings may carry other flag bits (e.g. ultrawide 5120x1440 with
+         * 0x88/0xa0); keeping resolution ahead of the flags==0 preference
+         * retains those while still preferring a natural timing at the same
+         * resolution (e.g. 4K@60 over 4K@75 with flags=0x10). */
         COMPARE((modes[i].pad[0] & 0x40u) == 0, (best->pad[0] & 0x40u) == 0);
+        if (g_ext_pd_port > 0)
+            COMPARE(timing_fits_link(&modes[i]), timing_fits_link(best));
         COMPARE(modes[i].width, best->width);
         COMPARE(modes[i].height, best->height);
+        COMPARE(modes[i].pad[0] == 0, best->pad[0] == 0);
         COMPARE(modes[i].fps, best->fps);
     }
 #undef COMPARE
@@ -446,7 +472,7 @@ static int displayd_try_bringup(const display_config_t* cfg) {
     chip_id = T8132;
     is_mac = 1;
 
-    g_color_max_bpp = cfg->dcp_index == 0 ? 32 : 40;
+    g_color_max_bpp = 32;
     g_dcp = dcp_init(cfg);
     if (!g_dcp) {
         printf("displayd: dcp_init failed\n");

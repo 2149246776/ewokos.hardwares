@@ -86,7 +86,8 @@ void timer_set_interval(uint32_t id, uint32_t times_per_sec) {
     timer_clear_interrupt(id);
     enable_cntv();
     /* Wider window once scheduling works: user-space display bring-up and
-     * observation must fit before the one-shot guard resets back to Linux. */
+     * observation must fit before the WD1 guard resets the SoC and the next
+     * boot enters the default EwokOS path. */
     unmask_fiq();
 }
 

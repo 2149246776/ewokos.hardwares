@@ -1053,8 +1053,10 @@ static int afk_epic_compact_command(afk_epic_ep_t *epic, int channel, u16 sub_ty
                                   response_call.group != request_call.group ||
                                   response_call.command != request_call.command ||
                                   response_call.data_len > available - sizeof(response_call));
+            bool iboot_refused = iboot && available == 0 &&
+                    (reply.length & 0xff000000u) == 0xe0000000u;
             if (reply.status == request_status && !invalid_call &&
-                !rtkit_deadline_expired(epic->afk->rtk)) {
+                !iboot_refused && !rtkit_deadline_expired(epic->afk->rtk)) {
                 size_t copy_size = min(cap, available);
                 if (copy_size)
                     memcpy(rxbuf, s->buffer + AFK_COMPACT_BODY_HDR + sizeof(reply), copy_size);
@@ -1062,7 +1064,7 @@ static int afk_epic_compact_command(afk_epic_ep_t *epic, int channel, u16 sub_ty
                     *rxsize = copy_size;
                 ret = rtkit_deadline_expired(epic->afk->rtk) ? -1 : 0;
             } else {
-                printf("EPIC: invalid compact RPC result (status=0x%x length=%u available=%zu)\n",
+                printf("EPIC: invalid compact RPC result (status=0x%x length=0x%x available=%zu)\n",
                        reply.status, reply.length, available);
             }
         } else {

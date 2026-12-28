@@ -8,8 +8,8 @@
 /*
  * Apple M4 Mac mini (Mac16,10 / J773g / T8132) hardware map.
  *
- * Boot chain: m1n1 -> U-Boot EFI -> GRUB (one-shot entry) ->
- * \EFI\EWOKOS\BOOTAA64.EFI -> kernel.bin copied to APPLE_M4_KERNEL_PHYS.
+ * Boot chain: m1n1 -> U-Boot EFI -> \EFI\BOOT\BOOTAA64.EFI ->
+ * \EFI\EWOKOS\KERNEL.BIN copied to APPLE_M4_KERNEL_PHYS.
  */
 
 /* Virtual offset of the early identity window's high-half alias. */

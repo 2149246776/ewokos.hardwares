@@ -294,8 +294,8 @@ static void power_pmu_prepare_shutdown(void) {
 
 static volatile uint32_t* _wdt_regs;
 
-/* Keep the loader's WD1 one-shot guard alive: if EwokOS ever wedges or a
- * driver hangs, powerd stops pinging and the SoC resets back to Linux. */
+/* Keep the loader's WD1 guard alive: if EwokOS ever wedges or a driver hangs,
+ * powerd stops pinging and the SoC resets into the default EwokOS boot path. */
 static void power_wdt_guard_ping(void) {
     if (_wdt_regs == NULL)
         return;
@@ -328,10 +328,9 @@ static volatile int _reboot_pending;
 
 static int power_loop_step(vdevice_t* dev, void* p) {
     (void)dev; (void)p;
-    /* Only take over the loader's one-shot WD1 guard after displayd has
-     * actually completed bring-up.  A black screen or a wedged displayd
-     * leaves the 77s loader guard armed so the machine resets back to the
-     * fallback boot path. */
+    /* Only take over the loader's WD1 guard after displayd has actually
+     * completed bring-up. A black screen or a wedged displayd leaves the 77s
+     * loader guard armed so the machine resets and re-enters EwokOS. */
     if (_reboot_pending) {
         proc_block_timeout(0, 1000000);
         return 0;

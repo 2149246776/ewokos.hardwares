@@ -26,6 +26,7 @@ typedef struct dptx_phy {
     u32 dcp_index;
     u32 atc_idx;
     u32 active_lanes;
+    u32 link_rate_mbps;
 } dptx_phy_t;
 
 int dptx_phy_activate(dptx_phy_t *phy)
@@ -331,13 +332,14 @@ int dptx_phy_set_active_lane_count(dptx_phy_t *phy, u32 num_lanes)
 
 int dptx_phy_set_link_rate(dptx_phy_t *phy, u32 link_rate)
 {
-    UNUSED(link_rate);
     u32 sts_1008, sts_1014;
 
     if (phy->type == DPTX_PHY_T8132_ATC) {
         int ret = atc_dp_set_rate(link_rate);
         printf("DPTX-PHY: ATC%u link rate=%u ret=%d\n",
                 dptx_phy_dcp_output(phy), link_rate, ret);
+        if (!ret)
+            phy->link_rate_mbps = link_rate;
         return ret;
     }
 
@@ -535,8 +537,18 @@ int dptx_phy_set_link_rate(dptx_phy_t *phy, u32 link_rate)
     // MMIO: R.4   0x23c544004 (dptx-phy[0], offset 0x4004) = 0x49
     // MMIO: W.4   0x23c544004 (dptx-phy[0], offset 0x4004) = 0x48
     clear32(phy->regs[0] + 0x4004, 0x01);
-
+    phy->link_rate_mbps = link_rate;
     return 0;
+}
+
+u32 dptx_phy_get_link_rate_mbps(dptx_phy_t *phy)
+{
+    return phy ? phy->link_rate_mbps : 0;
+}
+
+u32 dptx_phy_get_active_lanes(dptx_phy_t *phy)
+{
+    return phy ? phy->active_lanes : 0;
 }
 
 int dptx_phy_is_atc(dptx_phy_t *phy)

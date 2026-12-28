@@ -15,7 +15,7 @@
  *      remote-readable boot log without a serial port.
  *
  * The framebuffer is the only interactive channel on the Mac mini; EFI vars
- * are the crash breadcrumb that survives the watchdog reset back to Linux.
+ * are the crash breadcrumb that survives a watchdog reset into the next boot.
  */
 
 #ifdef APPLE_M4_QEMU_TEST

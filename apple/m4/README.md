@@ -30,7 +30,7 @@ system/     板级 BSP（libbsp、libagx、m4pglc）与用户态服务
 3. `INITRAMFS.IMG` 只包含最小 bootstrap：读取 `/etc/kernel/kernel.conf` 的 `rootfs = nvme`，启动 `timerd`、`ramfsd /tmp`、`sessiond`、救援终端 `ttyd`，由 `sdfsd -n /` 挂载 NVMe ext3 分区并 `switchroot`。
 4. 持久 rootfs 的 `/etc/init.rd` 启动网络、音频、视频解码、GPU/显示、USB/蓝牙、电源管理、字体与 X 桌面。
 
-完整 rootfs 与 bootstrap 镜像严格分离：bootstrap 约 37 个启动文件，持久 rootfs 承载全部服务和桌面应用。持久 rootfs 必须包含 mode 1777 的 `/tmp` 目录（`make -C hardwares/apple/m4/system desktop` 会自动创建）。
+完整 rootfs 与 bootstrap 镜像严格分离：bootstrap 约 20 个启动文件，持久 rootfs 承载全部服务和桌面应用。持久 rootfs 必须包含 mode 1777 的 `/tmp` 目录（`make -C hardwares/apple/m4/system desktop` 会自动创建）。
 
 ## 构建（macOS）
 
