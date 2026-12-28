@@ -40,6 +40,7 @@ hardwares/
 ├── lego.ev3/               # LEGO Mindstorms EV3 (ARM926EJ-S)
 ├── miyoo/                  # Miyoo 复古掌机 (Allwinner sunxi)
 ├── nvidia/
+│   ├── dgx.spark/          # NVIDIA DGX Spark (GB10 Grace Blackwell, ACPI/UEFI 启动)
 │   ├── orin.nano/          # NVIDIA Jetson Orin Nano (Tegra234, GA10B GPU)
 │   └── orin.nx/            # NVIDIA Jetson Orin NX 16GB on HDMI carriers (orin.nano user space)
 ├── orangepi/               # Orange Pi (Allwinner)
@@ -106,6 +107,7 @@ rootfs 按层组装 —— `basic` → `network` → `gui` → `x` —— `sd` �
 | `qcom/8gen3/` | Radxa Dragon QCOM8GEN3 · Qualcomm SC8280XP (8cx Gen3) | `aarch64` v8 | **Adreno 690** (a6xx) 2D/3D + 计算；Hexagon NPU | yes | 真实硬件（UEFI + PXE 启动，NVMe rootfs） | 活跃硬件移植 |
 | `nvidia/orin.nano/` | NVIDIA Jetson Orin Nano · Tegra234 | `aarch64` v8 | **GA10B** (Ampere, sm_87) 计算 + 3D；VIC 2D | yes | 真实硬件（UEFI loader） | bring-up 移植，GPU 已上板验证 |
 | `nvidia/orin.nx/` | NVIDIA Jetson Orin NX 16GB · Tegra234 | `aarch64` v8 | **GA10B**（沿用 `orin.nano`） | yes | 真实硬件（UEFI loader，HDMI） | GPU 与 LLM 已上板验证 |
+| `nvidia/dgx.spark/` | NVIDIA DGX Spark · GB10 Grace Blackwell | `aarch64` v8 | **GB10 Blackwell**（GSP-RM/CE/PGL/Vulkan/OpenCL）+ `bsp_g2d` | yes（20 核） | 真实硬件（UEFI + ACPI 启动，ext3 RAMFS） | 活跃，WiFi/BT/GPU/显示栈已上板验证 |
 | `clockwork/picocalc/` | ClockworkPi PicoCalc · Rockchip RK3506 | `arm` v7 | 无（framebuffer） | yes | QEMU (`raspi2b`) + 真实硬件 | 专用板卡移植 |
 | `powkiddy/rk3128/` | Rockchip RK3128 板卡 | `arm` v7 | 无（framebuffer） | yes | QEMU (`raspi2b`) + 真实硬件 | 在树移植 |
 | `miyoo/` | Miyoo 掌机 · Allwinner sunxi | `arm` v7 (Cortex-A7) | 无（framebuffer） | yes | 真实硬件 | 活跃掌机移植 |
@@ -115,9 +117,9 @@ rootfs 按层组装 —— `basic` → `network` → `gui` → `x` —— `sd` �
 | `x86/` | x86 / x86_64 PC | `x86` (`x64`) | 无（VBE/framebuffer） | yes（4 核） | QEMU (`pc`) | 机器本地内核 + 系统 |
 
 Raspberry Pi 家族使用 VideoCore，`qcom/8gen3` 驱动 Adreno 690，
-`nvidia/orin.nano` 驱动 GA10B（外加 VIC 2D 引擎）；Rockchip、Allwinner、
-EV3、RISC-V 和 x86 移植驱动普通 framebuffer，走软件/NEON/SSE 的
-`bsp_g2d` 路径。
+`nvidia/orin.nano` 驱动 GA10B（外加 VIC 2D 引擎）、`nvidia/dgx.spark` 驱动
+GB10 Blackwell GPU；Rockchip、Allwinner、EV3、RISC-V 和 x86 移植驱动普通
+framebuffer，走软件/NEON/SSE 的 `bsp_g2d` 路径。
 
 ---
 
@@ -225,6 +227,23 @@ EV3、RISC-V 和 x86 移植驱动普通 framebuffer，走软件/NEON/SSE 的
 - **自有部分**：内核 MPIDR 表；loader 接管 UEFI 已在驱动的 HDMI 扫描输出，
   并可从 NVMe extent 读取大于 ESP 的启动 ramfs；配套的 `libs/bsp` 和
   `fbdisplayd`。详见该目录 README。
+
+### `nvidia/dgx.spark/` — NVIDIA DGX Spark (GB10 Grace Blackwell)
+
+- **配置**：`ARCH=aarch64` v8、`HW=dgx.spark`、`PAGE_SIZE=16k`、`SMP=yes`
+  （20 核：10×X925 + 10×A725），另有 `SMP=no` 的 `kernel_up.bin`；
+  UEFI loader + ACPI 表发现硬件，`rootfs=self`（ext3 启动 RAMFS），
+  SBSA 看门狗失败时复位回固件默认引导项。
+- **libs**：`bsp`（bootfs/RAMFS、NVMe block、GOP framebuffer、`bsp_bt`、
+  `bsp_gpu/g2d/g3d/cl` 契约）、`gb10pglc`（PGL GPU 编译后端）、`gpu/`
+  里的 GSP-RM/CE/PGL 用户态守护 `gpuinit`（SMMUv3、SEC2 COTv2、GSP-RM 580）。
+- **drivers**：`uartd`、`fbdisplayd`、`wland`（MT7925 WiFi）、`btusbd`（轮询
+  xHCI + MT7925 蓝牙）、`tempd`、`rtcd`、`powerd`、`rngd`、`watchdogd`、
+  `kmsgd`、`ethd`、`ext4fsd`、`zerod`/`fulld`，并复用共享 `displaymand`、
+  `sdfat32fsd`、`g2dd`、`btd`、`netd`、`timed`、`xserverd`。
+- **docs/**：构建/部署/回归流程与平台事实见板级 `README.md`；固件来源说明见
+  `firmware/README.md`。已知限制：RTL8127 有线网卡链路掉电需物理上电复测，
+  ConnectX-7 无驱动，显示 modeset 与外部 USB hub/HID/MSC 未实现。
 
 ### `clockwork/picocalc/` — ClockworkPi PicoCalc (Rockchip RK3506)
 

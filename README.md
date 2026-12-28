@@ -43,6 +43,7 @@ hardwares/
 ├── lego.ev3/               # LEGO Mindstorms EV3 (ARM926EJ-S)
 ├── miyoo/                  # Miyoo retro handheld (Allwinner sunxi)
 ├── nvidia/
+│   ├── dgx.spark/          # NVIDIA DGX Spark (GB10 Grace Blackwell, ACPI/UEFI boot)
 │   ├── orin.nano/          # NVIDIA Jetson Orin Nano (Tegra234, GA10B GPU)
 │   └── orin.nx/            # NVIDIA Jetson Orin NX 16GB on HDMI carriers (orin.nano user space)
 ├── orangepi/               # Orange Pi (Allwinner)
@@ -110,6 +111,7 @@ validation depth varies by board.
 | `qcom/8gen3/` | Radxa Dragon QCOM8GEN3 · Qualcomm SC8280XP (8cx Gen3) | `aarch64` v8 | **Adreno 690** (a6xx) 2D/3D + compute; Hexagon NPU | yes | Real HW (UEFI + PXE boot, NVMe rootfs) | Active HW port |
 | `nvidia/orin.nano/` | NVIDIA Jetson Orin Nano · Tegra234 | `aarch64` v8 | **GA10B** (Ampere, sm_87) compute + 3D; VIC 2D | yes | Real HW (UEFI loader) | Bring-up port, GPU board-verified |
 | `nvidia/orin.nx/` | NVIDIA Jetson Orin NX 16GB · Tegra234 | `aarch64` v8 | **GA10B** (inherits `orin.nano`) | yes | Real HW (UEFI loader, HDMI) | GPU and LLM board-verified |
+| `nvidia/dgx.spark/` | NVIDIA DGX Spark · GB10 Grace Blackwell | `aarch64` v8 | **GB10 Blackwell** (GSP-RM/CE/PGL/Vulkan/OpenCL) + `bsp_g2d` | yes (20 cores) | Real HW (UEFI + ACPI boot, ext3 RAMFS) | Active; WiFi/BT/GPU/display stack board-verified |
 | `clockwork/picocalc/` | ClockworkPi PicoCalc · Rockchip RK3506 | `arm` v7 | none (framebuffer) | yes | QEMU (`raspi2b`) + real HW | Specialized board port |
 | `powkiddy/rk3128/` | Rockchip RK3128 board | `arm` v7 | none (framebuffer) | yes | QEMU (`raspi2b`) + real HW | In-tree port |
 | `miyoo/` | Miyoo handheld · Allwinner sunxi | `arm` v7 (Cortex-A7) | none (framebuffer) | yes | Real HW | Active handheld port |
@@ -118,10 +120,10 @@ validation depth varies by board.
 | `qemu.riscv/` | QEMU RISC-V `virt` | `rv64` | none | yes (4 cores) | QEMU (MTTCG) | Active SMP desktop port |
 | `x86/` | x86 / x86_64 PC | `x86` (`x64`) | none (VBE/framebuffer) | yes (4 cores) | QEMU (`pc`) | Machine-local kernel + system |
 
-The Raspberry Pi families use VideoCore, `qcom/8gen3` drives an Adreno 690 and
-`nvidia/orin.nano` a GA10B (+ the VIC 2D engine); the Rockchip, Allwinner, EV3,
-RISC-V, and x86 ports drive a plain framebuffer with the software/NEON/SSE
-`bsp_g2d` paths.
+The Raspberry Pi families use VideoCore, `qcom/8gen3` drives an Adreno 690,
+`nvidia/orin.nano` a GA10B (+ the VIC 2D engine), `nvidia/dgx.spark` a GB10
+Blackwell GPU; the Rockchip, Allwinner, EV3, RISC-V, and x86 ports drive a
+plain framebuffer with the software/NEON/SSE `bsp_g2d` paths.
 
 ---
 
@@ -229,6 +231,25 @@ RISC-V, and x86 ports drive a plain framebuffer with the software/NEON/SSE
 - **Own parts**: the kernel MPIDR table, a loader that adopts the HDMI
   scan-out UEFI already drives and can read a large boot ramfs from NVMe
   extents, plus `libs/bsp` and `fbdisplayd` for that scan-out. See its README.
+
+### `nvidia/dgx.spark/` — NVIDIA DGX Spark (GB10 Grace Blackwell)
+
+- **Config**: `ARCH=aarch64` v8, `HW=dgx.spark`, `PAGE_SIZE=16k`, `SMP=yes`
+  (20 cores: 10×X925 + 10×A725) plus a UP `kernel_up.bin`; UEFI loader with
+  ACPI table discovery, `rootfs=self` ext3 boot RAMFS, and an SBSA watchdog
+  reset path to the firmware default boot entry.
+- **libs**: `bsp` (bootfs/RAMFS, NVMe block, GOP framebuffer, `bsp_bt`,
+  `bsp_gpu/g2d/g3d/cl` contracts), `gb10pglc` (PGL GPU compiler backend), and
+  the `gpu/` GSP-RM/CE/PGL user-space daemon `gpuinit` (SMMUv3, SEC2 COTv2,
+  GSP-RM 580).
+- **drivers**: `uartd`, `fbdisplayd`, `wland` (MT7925 WiFi), `btusbd` (polled
+  xHCI + MT7925 Bluetooth), `tempd`, `rtcd`, `powerd`, `rngd`, `watchdogd`,
+  `kmsgd`, `ethd`, `ext4fsd`, `zerod`/`fulld`, reusing shared `displaymand`,
+  `sdfat32fsd`, `g2dd`, `btd`, `netd`, `timed`, `xserverd`.
+- **docs**: build/deploy/regression flow and platform facts are in the board
+  `README.md`; firmware provenance is in `firmware/README.md`. Known limits:
+  RTL8127 wired NIC link is down after a cold power state, ConnectX-7 has no
+  driver, display modeset and external USB hub/HID/MSC are not implemented.
 
 ### `clockwork/picocalc/` — ClockworkPi PicoCalc (Rockchip RK3506)
 
