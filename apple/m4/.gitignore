@@ -9,3 +9,4 @@
 /efi/*.IMG
 /efi/build/
 /system/build_aarch64/
+/firmware/

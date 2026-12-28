@@ -46,6 +46,12 @@ basic_sys: kernel_heads ewok_heads platform_headers
 	$(MAKE) -C drivers
 	$(MAKE) -C $(SYS_ROOT_DIR)/network HW=$(HW) ARCH=$(ARCH)
 	$(MAKE) -C $(EWOKOS_ROOT_DIR)/projects/kllm HW=$(HW) ARCH=$(ARCH)
+	@if [ ! -d ../firmware/brcm ] || [ ! -f ../firmware/apple/avd-fw-v5-t1.bin ]; then \
+		echo "ERROR: missing Apple M4 firmware; obtain it per docs/firmware.md"; exit 1; \
+	fi
+	@mkdir -p ${TARGET_DIR}/etc/firmware/brcm ${TARGET_DIR}/usr/lib/firmware/apple
+	@cp -p ../firmware/brcm/* ${TARGET_DIR}/etc/firmware/brcm/
+	@cp -p ../firmware/apple/avd-fw-v5-t1.bin ${TARGET_DIR}/usr/lib/firmware/apple/
 	@mkdir -p ${TARGET_DIR}/etc
 	@cp -Rp etc/basic/. ${TARGET_DIR}/etc/
 

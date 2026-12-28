@@ -6,6 +6,7 @@
 
 - [docs/partition-layout.md](docs/partition-layout.md)：目标机 GPT 分区布局、ESP 文件与 rootfs 文件系统参数。
 - [docs/macos-install.md](docs/macos-install.md)：从 macOS 独立完成构建、rootfs 镜像制作、写入分区、部署 ESP 与启动验证。
+- [docs/firmware.md](docs/firmware.md)：从 macOS 恢复映像与目标机 FactoryData 获取 Wi-Fi/蓝牙/AVD 固件并放入本地 `firmware/` 目录（该目录不入库）。
 - [docs/driver-progress.md](docs/driver-progress.md)：各驱动/子系统真机验证进度与待完成项。
 
 ## 目录结构
@@ -42,6 +43,8 @@ export PATH="/opt/homebrew/opt/e2fsprogs/sbin:$PATH"
 ```
 
 还需要 `aarch64-none-elf-gcc` / `aarch64-none-elf-ld` / `aarch64-none-elf-objcopy` 在 `PATH` 中，并检出本仓库的 `hardwares` 与 `projects` 子模块。
+
+首次构建前按 [docs/firmware.md](docs/firmware.md) 准备 `hardwares/apple/m4/firmware/`（git 忽略）。
 
 ```bash
 make -C hardwares/apple/m4/kernel -j"$(sysctl -n hw.ncpu)"
