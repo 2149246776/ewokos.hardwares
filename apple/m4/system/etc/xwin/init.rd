@@ -20,6 +20,8 @@
 @/bin/ipcserv /drivers/m4/g2dd /dev/g2d
 @/bin/ipcserv /drivers/displaymand
 @/bin/ipcserv /drivers/m4/displayd /dev/disp0
+# VNC mirror + remote input server (xserverd auto-attaches the mirror).
+@/bin/ipcserv /drivers/m4/vncd /dev/vnc
 # USB host controller + HID input.
 @/bin/ipcserv /drivers/m4/usbhostd /dev/usb0
 @/bin/ipcserv /drivers/m4/hid_keybd /dev/keyb0 /dev/usb0
@@ -36,6 +38,9 @@
 @/bin/bgrun /sbin/x/xmouse /dev/mouse1
 @/bin/bgrun /sbin/x/xim_none /dev/keyb0
 @/bin/bgrun /sbin/x/xim_none /dev/keyb1
+# Remote VNC input: /dev/vnc doubles as a mouse + keyboard device.
+@/bin/bgrun /sbin/x/xmouse /dev/vnc
+@/bin/bgrun /sbin/x/xim_none /dev/vnc
 @/bin/bgrun /bin/x/xsession misa
 # Keep the persistent init alive; sleep() uses a 32-bit microsecond argument.
 /bin/sleep 3600
