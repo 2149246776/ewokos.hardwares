@@ -115,6 +115,12 @@
 #define NVME_CQE_PHASE 1u
 #define NVME_CQE_STATUS_MASK 0xfffeu
 
+/* Completion-wait pacing (see nvme_submit): busy-spin this long to catch
+ * fast completions at full latency, then park in ~one-tick usleep slices.
+ * The timeout is wall-clock so the park tail cannot stretch hang detection. */
+#define NVME_POLL_SPIN_US    1000u
+#define NVME_POLL_TIMEOUT_MS 5000u
+
 typedef struct {
     u8 opcode;
     u8 flags;
@@ -332,8 +338,23 @@ static int nvme_submit(bool admin, nvme_sqe_t* sqe, u32* result) {
     nvme_ring_sq(admin, tag);
     nvme_poll_rtkit();
 
+    /*
+     * Completion wait: spin-then-park. A tight busy-spin window covers the
+     * fast-completion case (small ANS2 reads finish in tens of microseconds)
+     * at full latency; past the window we park in usleep(500) slices (~one
+     * scheduler tick, CPU 0%) instead of holding a core. The old loop spun
+     * the ENTIRE wait with a dsb sy every iteration and only relaxed every
+     * 65536 spins -- and that relax was usleep(10), which libc routes to a
+     * precise busy-spin (<=200us), so it never actually parked. Any burst of
+     * rootfs I/O therefore pinned a core in here for the whole completion
+     * latency. The outer bound is wall-clock so the park tail cannot stretch
+     * hang detection.
+     */
     u64 start = kernel_tic_ms(0);
-    for (u32 spins = 0; ; spins++) {
+    uint64_t spin_ns0 = 0;
+    bool spin_done = (kernel_tic_nsec(&spin_ns0) != 0);
+    u32 spins = 0;
+    for (;;) {
         /* CQ entries are written by ANS DMA; order all loads after dsb. */
         __asm__ volatile("dsb sy" ::: "memory");
         nvme_cqe_t* cqe = &cqes[*headp];
@@ -364,22 +385,34 @@ static int nvme_submit(bool admin, nvme_sqe_t* sqe, u32* result) {
             }
             return 0;
         }
-        if ((spins & 0xffffu) == 0) {
-            nvme_poll_rtkit();
-            u32 cc = rd32(NVME_REG_CC);
-            if ((cc & NVME_CC_ENABLE) == 0) {
-                _last_cc = cc;
-                _last_csts = rd32(NVME_REG_CSTS);
-                return -1;
+        if (!spin_done) {
+            /* bounded tight spin; re-read the clock every 64 iterations so
+             * the hot path stays a bare dsb + status load */
+            if ((++spins & 0x3fu) == 0) {
+                uint64_t now;
+                if (kernel_tic_nsec(&now) != 0 ||
+                        now - spin_ns0 >= (uint64_t)NVME_POLL_SPIN_US * 1000ULL)
+                    spin_done = true;
             }
-            if (kernel_tic_ms(0) - start > 5000u) {
-                klog("nvme: cmd op=%02x timeout CC=0x%08x CSTS=0x%08x\n",
-                        sqe->opcode, rd32(NVME_REG_CC), rd32(NVME_REG_CSTS));
-                _failed = 1;
-                return -1;
-            }
-            usleep(10);
+            if (!spin_done)
+                continue;
         }
+        /* park phase: drain RTKit, verify the controller is still enabled,
+         * and enforce the wall-clock timeout once per ~tick slice */
+        nvme_poll_rtkit();
+        u32 cc = rd32(NVME_REG_CC);
+        if ((cc & NVME_CC_ENABLE) == 0) {
+            _last_cc = cc;
+            _last_csts = rd32(NVME_REG_CSTS);
+            return -1;
+        }
+        if (kernel_tic_ms(0) - start > NVME_POLL_TIMEOUT_MS) {
+            klog("nvme: cmd op=%02x timeout CC=0x%08x CSTS=0x%08x\n",
+                    sqe->opcode, rd32(NVME_REG_CC), rd32(NVME_REG_CSTS));
+            _failed = 1;
+            return -1;
+        }
+        usleep(500);
     }
     return -1;
 }
