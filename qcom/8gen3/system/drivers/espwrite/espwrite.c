@@ -76,6 +76,9 @@ static uint32_t _esp_sectors = 0;
 static int _usb_pid = -1;
 static int _nvme_pid = -1;
 static int _nvme_force_pid = -1;
+/* Disk LBA size reported by BLK_INFO (512 on most boards, 4096 on Apple
+ * ANS2); the FAT32 layer always works in 512-byte sectors. */
+static uint32_t _nvme_lba_size = SECTOR_SIZE;
 /* -p <n>: use GPT partition n (1-based, any type) instead of the first
  * partition typed as ESP.  Needed where the loader payload lives on a
  * separate FAT32 BOOT partition (e.g. tw220: p1 ESP, p2 BOOT with /q8b/). */
@@ -113,33 +116,70 @@ static int usb_io(int write, int32_t sector, void* buf, uint32_t count) {
     return 0;
 }
 
-/* NVMe: the rootfs daemon (sdfsd -n) is the controller owner and serves
- * raw LBAs on its "/" node.  The FAT32 library works in 512-byte sectors,
- * so the disk's LBA size must be 512 (checked once in nvme_attach). */
-static int nvme_io(int write, int32_t sector, void* buf, uint32_t count) {
+/* Raw LBA transfer through the controller owner, chunked by the IPC cap. */
+static int nvme_blk_io(int write, uint64_t lba, void* buf, uint32_t nlbas) {
     uint8_t* p = buf;
-    if (sector < 0)
-        return -1;
-    while (count != 0) {
-        uint32_t n = count > SDFSD_BLK_MAX_LBAS ? SDFSD_BLK_MAX_LBAS : count;
+    while (nlbas != 0) {
+        uint32_t n = nlbas > SDFSD_BLK_MAX_LBAS ? SDFSD_BLK_MAX_LBAS : nlbas;
         proto_t in, out;
-        PF->init(&in)->addi64(&in, (int64_t)sector)->addi(&in, n);
-        if (write) PF->add(&in, p, n * SECTOR_SIZE);
+        PF->init(&in)->addi64(&in, (int64_t)lba)->addi(&in, n);
+        if (write) PF->add(&in, p, n * _nvme_lba_size);
         PF->init(&out);
         int ret = dev_cntl_by_pid(_nvme_pid,
                 write ? SDFSD_CMD_BLK_WRITE : SDFSD_CMD_BLK_READ, &in, &out);
         if (ret == 0 && !write) {
             int32_t len = 0;
             void* data = proto_read(&out, &len);
-            if (data == NULL || len != (int32_t)(n * SECTOR_SIZE)) ret = -1;
+            if (data == NULL || len != (int32_t)(n * _nvme_lba_size)) ret = -1;
             else memcpy(p, data, len);
         }
         PF->clear(&in);
         PF->clear(&out);
         if (ret != 0) return -1;
-        sector += n;
-        count -= n;
-        p += n * SECTOR_SIZE;
+        lba += n;
+        nlbas -= n;
+        p += n * _nvme_lba_size;
+    }
+    return 0;
+}
+
+/* NVMe: the rootfs daemon (sdfsd -n) is the controller owner and serves
+ * raw LBAs on its "/" node.  The FAT32 library works in 512-byte sectors,
+ * so translate onto the disk's LBA size; unaligned head/tail use a
+ * read-modify-write bounce (the ESP has no other writer). */
+static int nvme_io(int write, int32_t sector, void* buf, uint32_t count) {
+    uint32_t lba = _nvme_lba_size;
+    uint8_t bounce[4096];
+    if (sector < 0)
+        return -1;
+    if (lba < SECTOR_SIZE || lba > sizeof(bounce) || (lba & (lba - 1)) != 0)
+        return -1;
+    uint64_t off = (uint64_t)(uint32_t)sector * SECTOR_SIZE;
+    uint32_t len = count * SECTOR_SIZE;
+    uint8_t* p = buf;
+    while (len > 0) {
+        uint64_t slba = off / lba;
+        uint32_t o = (uint32_t)(off % lba);
+        if (o == 0 && len >= lba) {
+            uint32_t n = len / lba;
+            if (nvme_blk_io(write, slba, p, n) != 0)
+                return -1;
+            uint32_t bytes = n * lba;
+            p += bytes; off += bytes; len -= bytes;
+        } else {
+            uint32_t n = lba - o;
+            if (n > len) n = len;
+            if (nvme_blk_io(0, slba, bounce, 1) != 0)
+                return -1;
+            if (write) {
+                memcpy(bounce + o, p, n);
+                if (nvme_blk_io(1, slba, bounce, 1) != 0)
+                    return -1;
+            } else {
+                memcpy(p, bounce + o, n);
+            }
+            p += n; off += n; len -= n;
+        }
     }
     return 0;
 }
@@ -164,9 +204,11 @@ static int nvme_attach(void) {
         int64_t lbas = proto_read_int64(&out);
         int64_t pstart = proto_read_int64(&out);
         int64_t pend = proto_read_int64(&out);
-        if (lba_size == SECTOR_SIZE && lbas > 0) {
-            printf("espwrite: nvme disk lbas=%lld rootfs lba=%lld..%lld\n",
-                    (long long)lbas, (long long)pstart, (long long)pend);
+        if (lba_size >= SECTOR_SIZE && lba_size <= 4096 &&
+                (lba_size & (lba_size - 1)) == 0 && lbas > 0) {
+            _nvme_lba_size = (uint32_t)lba_size;
+            printf("espwrite: nvme disk lbas=%lld lba_size=%d rootfs lba=%lld..%lld\n",
+                    (long long)lbas, lba_size, (long long)pstart, (long long)pend);
             _nvme_pid = probe_pid;
             ret = 0;
         } else {
