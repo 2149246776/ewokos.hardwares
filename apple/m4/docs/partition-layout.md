@@ -7,7 +7,7 @@
 | 磁盘 | — | 251,000,193,024 B（245,117,376 KiB） | 内部 NVMe | — |
 | p1 | 24,576 B（LBA 48） | 524,288,000 B（500 MiB） | Apple iSCPreboot | 保持原样，不修改 |
 | p2 | 524,312,576 B（LBA 1,024,048） | 233,480,126,464 B（217.45 GiB） | Apple APFS（macOS 系统卷） | 保持原样，不修改 |
-| p3 | 234,004,439,040 B（LBA 457,039,920） | 2,499,805,184 B（2.33 GiB） | 既有辅助分区 | 保持原样，不修改 |
+| p3 | 234,004,439,040 B（LBA 457,039,920） | 2,499,805,184 B（2.33 GiB） | APFS 启动 stub（第二引导 System 卷，基线卷名 `EwokOS`） | 由第二引导安装创建，保留，勿删除 |
 | p4 | 236,504,244,224 B（LBA 461,922,352） | 536,870,912 B（512 MiB） | EFI System Partition，FAT32，卷标 `EWOKOS` | EwokOS EFI 载荷 |
 | p5 | 237,041,115,136 B（LBA 462,970,928） | 8,589,934,592 B（8 GiB） | 数据分区（ext3，卷标 `ewokos-root`） | EwokOS 持久 rootfs |
 | p6 | 245,631,508,480 B（LBA 479,749,040） | 5,368,664,064 B（5 GiB） | Apple Recovery | 保持原样，不修改 |
@@ -16,12 +16,15 @@
 
 ## ESP（p4 / 512 MiB FAT32，卷标 `EWOKOS`）
 
+p3 的 APFS 启动 stub 与 p4 ESP 由 [bootloader-install.md](bootloader-install.md) 描述的第二引导安装创建；p3 通过配对 Recovery/1TR 注册 m1n1 启动对象，运行时从 ESP 加载 stage2 `/m1n1/boot.bin`。
+
 基线启动所需文件：
 
 ```text
-/EFI/BOOT/BOOTAA64.EFI        EwokOS UEFI 启动器（由固件环境加载）
+/EFI/BOOT/BOOTAA64.EFI        EwokOS UEFI 启动器（由第二引导 UEFI 环境加载）
 /EFI/EWOKOS/KERNEL.BIN        EwokOS 内核镜像
 /EFI/EWOKOS/INITRAMFS.IMG     16 MiB ext3 最小 bootstrap
+/m1n1/boot.bin                第二引导 stage2（m1n1/U-Boot）
 ```
 
 启动器默认直接进入 EwokOS；`/EFI/BOOT` 下其他原有引导文件保持原样，不要覆盖。

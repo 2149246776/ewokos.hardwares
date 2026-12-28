@@ -5,6 +5,7 @@
 ## 文档
 
 - [docs/partition-layout.md](docs/partition-layout.md)：目标机 GPT 分区布局、ESP 文件与 rootfs 文件系统参数。
+- [docs/bootloader-install.md](docs/bootloader-install.md)：Apple Silicon 第二引导（m1n1 / U-Boot）安装前置条件、stage1/stage2 与 1TR 最终化流程。
 - [docs/macos-install.md](docs/macos-install.md)：从 macOS 独立完成构建、rootfs 镜像制作、写入分区、部署 ESP 与启动验证。
 - [docs/firmware.md](docs/firmware.md)：从 macOS 恢复映像与目标机 FactoryData 获取 Wi-Fi/蓝牙/AVD 固件并放入本地 `firmware/` 目录（该目录不入库）。
 - [docs/driver-progress.md](docs/driver-progress.md)：各驱动/子系统真机验证进度与待完成项。
@@ -12,7 +13,7 @@
 ## 目录结构
 
 ```text
-docs/       基线文档（分区、macOS 安装、驱动进度）
+docs/       基线文档（分区、第二引导安装、macOS 安装、固件、驱动进度）
 include/    平台共享头文件 apple_m4_platform.h
 efi/        UEFI 启动器与 bootstrap 构建
               main.c      -> BOOTAA64.EFI
@@ -37,20 +38,25 @@ system/     板级 BSP（libbsp、libagx、m4pglc）与用户态服务
 前置工具：
 
 ```bash
+git submodule update --init hardwares projects
 xcode-select --install
+brew install --cask gcc-aarch64-embedded
 brew install e2fsprogs e2tools
 export PATH="/opt/homebrew/opt/e2fsprogs/sbin:$PATH"
 ```
 
-还需要 `aarch64-none-elf-gcc` / `aarch64-none-elf-ld` / `aarch64-none-elf-objcopy` 在 `PATH` 中，并检出本仓库的 `hardwares` 与 `projects` 子模块。
-
-首次构建前按 [docs/firmware.md](docs/firmware.md) 准备 `hardwares/apple/m4/firmware/`（git 忽略）。
+`gcc-aarch64-embedded` 提供 `aarch64-none-elf-gcc` / `aarch64-none-elf-ld` / `aarch64-none-elf-objcopy`，`e2fsprogs` 与 `e2tools` 提供 `mke2fs`/`debugfs`/`e2fsck`/`e2cp`。首次构建前按 [docs/firmware.md](docs/firmware.md) 准备 `hardwares/apple/m4/firmware/`（git 忽略）。
 
 ```bash
 make -C hardwares/apple/m4/kernel -j"$(sysctl -n hw.ncpu)"
+make -C hardwares/apple/m4/system desktop_sys
+make -C projects/opengl HW=m4 ARCH=aarch64
+make -C projects/imgui HW=m4 ARCH=aarch64
 make -C hardwares/apple/m4/system desktop
 make -C hardwares/apple/m4/efi bundle
 ```
+
+`projects/opengl` 与 `projects/imgui` 必须在 `system desktop` 的 3D 示例阶段之前构建，以安装 `libEGL.a`、`libGLESv2.a` 和 `libimgui_gles.a`。
 
 产物：
 
