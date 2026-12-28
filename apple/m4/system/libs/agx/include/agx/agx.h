@@ -53,6 +53,33 @@ enum {
 #define AGX_SHADER_ROTATE     38
 #define AGX_SHADER_TRIANGLE   39
 #define AGX_SHADER_SCALE_ALPHA 40
+/* Benchmark kernels appended to the fullscreen descriptor table. */
+#define AGX_SHADER_BENCH_FMA  41
+#define AGX_SHADER_BENCH_BW   42
+#define AGX_SHADER_KLLM_Q4K_S4   43
+#define AGX_SHADER_KLLM_Q6K_T4A   44
+#define AGX_SHADER_KLLM_RMSNORM_ADD8   45
+#define AGX_SHADER_KLLM_ROPE64   46
+#define AGX_SHADER_KLLM_ATTN_GQA64   47
+#define AGX_SHADER_KLLM_SILU_MUL   48
+#define AGX_SHADER_KLLM_ARGMAX   49
+#define AGX_SHADER_KLLM_Q4K_GU_S   50
+#define AGX_SHADER_KLLM_LTU8   51
+/* Legacy aliases kept for bench command compilation. */
+#define AGX_SHADER_KLLM_Q4K   43
+#define AGX_SHADER_KLLM_Q6K   44
+#define AGX_SHADER_KLLM_Q4K_R2 43
+#define AGX_SHADER_KLLM_Q4K_R4 43
+#define AGX_SHADER_KLLM_Q6K_W4 44
+#define AGX_SHADER_KLLM_Q6K_T4 44
+#define AGX_SHADER_KLLM_Q4K_S2 43
+#define AGX_SHADER_KLLM_RMSNORM_ADD 45
+#define AGX_SHADER_KLLM_ARGMAX256 49
+#define AGX_SHADER_KLLM_ARGMAX1024 49
+#define AGX_SHADER_KLLM_Q4K_H2 43
+#define AGX_SHADER_KLLM_Q4K_H4 43
+#define AGX_SHADER_KLLM_Q4K_GU 50
+
 
 struct agx_fill_params {
 	uint32_t dst_base;    /* word offset inside AGX_BUF_DST */
@@ -149,5 +176,28 @@ struct agx_job {
 	uint32_t lx, ly, lz;   /* optional local-size override (0 = shader default) */
 };
 int agx_dispatch_batch(const struct agx_job *jobs, uint32_t count);
+
+
+/* Batched kllm compute graph: multiple launches in one firmware Work.
+ * res_va is indexed by GLSL binding number (0..7); binding 3 is reserved
+ * for the per-job std140 uniform block copied from params. */
+struct agx_kjob {
+	int shader_id;
+	uint32_t gx, gy, gz;   /* group counts */
+	const void* params;
+	uint32_t params_size;
+	uint64_t res_va[8];
+};
+
+/* Map a DMA physical range into the AGX user UAT at a caller-chosen VA
+ * (0x0..0x3fffffffff, 16 KiB aligned). Call agx_kllm_flush() once after a
+ * batch of maps before dispatching. */
+int agx_kllm_map(uint64_t va, uint64_t phy, uint32_t bytes);
+void agx_kllm_flush(void);
+int agx_dispatch_kllm(const struct agx_kjob* jobs, uint32_t count);
+
+/* Live firmware bundle / SGX diagnostic register reads. */
+uint32_t agx_fw_bundle_read32(uint32_t offset);
+uint32_t agx_sgx_read32(uint32_t offset);
 
 #endif

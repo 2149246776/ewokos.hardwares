@@ -21,8 +21,10 @@ include $(SYS_ROOT_DIR)/platform/make.inc
 basic: basic_sys
 	@$(MAKE) final
 
-desktop: desktop_sys 3d_apps
+desktop: desktop_sys
+	@$(MAKE) 3d_apps
 	@$(MAKE) final
+	@chmod 1777 $(FINAL_DIR)/tmp
 
 platform_headers:
 	@mkdir -p $(BUILD_DIR)/include
@@ -41,9 +43,10 @@ basic_sys: kernel_heads ewok_heads platform_headers
 	$(MAKE) -C $(SYS_ROOT_DIR)/gui/drivers/hid_keybd
 	$(MAKE) -C $(SYS_ROOT_DIR)/gui/drivers/hid_moused
 	$(MAKE) -C $(SYS_ROOT_DIR)/gui/drivers/btd BSP_LFLAGS=-lbsp
-	$(MAKE) -C bin
 	$(MAKE) -C drivers
+	$(MAKE) -C bin
 	$(MAKE) -C $(SYS_ROOT_DIR)/network HW=$(HW) ARCH=$(ARCH)
+	$(MAKE) -C $(EWOKOS_ROOT_DIR)/projects/kllm HW=$(HW) ARCH=$(ARCH)
 	@mkdir -p ${TARGET_DIR}/etc
 	@cp -Rp etc/basic/. ${TARGET_DIR}/etc/
 
@@ -60,7 +63,8 @@ desktop_sys: basic_sys
 	@mkdir -p ${TARGET_DIR}/usr/system/fonts ${TARGET_DIR}/usr/system/icons \
 		${TARGET_DIR}/usr/system/images ${TARGET_DIR}/usr/x/themes \
 		${TARGET_DIR}/usr/x/xlauncher ${TARGET_DIR}/usr/x/xwm/misa \
-		${TARGET_DIR}/etc/x ${TARGET_DIR}/home/misa
+		${TARGET_DIR}/etc/x ${TARGET_DIR}/home/misa ${TARGET_DIR}/tmp
+	@chmod 1777 ${TARGET_DIR}/tmp
 	@cp -Rp $(SYS_ROOT_DIR)/xwin/usr/system/images/. ${TARGET_DIR}/usr/system/images/
 	@cp -Rp $(SYS_ROOT_DIR)/xwin/usr/system/icons/. ${TARGET_DIR}/usr/system/icons/
 	@cp -Rp $(SYS_ROOT_DIR)/gui/usr/system/icons/. ${TARGET_DIR}/usr/system/icons/

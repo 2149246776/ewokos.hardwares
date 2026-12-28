@@ -45,6 +45,11 @@ uint32_t bsp_g2d_version(void);
    of its own and always returns -1. */
 int32_t bsp_g2d_cmd(int argc, char** argv, char* buf, uint32_t len);
 
+/* kllm AGX compute graph: map a client DMA run into the GPU UAT and submit a
+   batch of compute jobs packed in a client dma command buffer. */
+int32_t bsp_g2d_kllm_map(uint64_t gpu_va, uint64_t phy, uint32_t bytes);
+int32_t bsp_g2d_kllm_submit(const void* cmd, uint32_t bytes);
+
 /* *_phy carries the resolved physical base of the buffer (shm / dma
    memory, always physically contiguous), required by hardware 2d paths
    that work on physical addresses; 0 when no base could be resolved. */

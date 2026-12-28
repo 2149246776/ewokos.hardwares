@@ -19,7 +19,8 @@ $(AGX): $(LIB_AGX_OBJS)
 	cp -r include/* $(TARGET_DIR)/include
 
 $(ARCH)/src/agx_boot.o: src/agx_boot.c src/agx_boot_blobs.h \
-		src/agx_shaders_gen.h src/agx_fs_shaders_gen.h include/agx/agx.h
+		src/agx_shaders_gen.h src/agx_fs_shaders_gen.h \
+		src/agx_kllm_shaders_gen.h include/agx/agx.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 

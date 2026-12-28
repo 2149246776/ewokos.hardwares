@@ -1282,7 +1282,7 @@ typedef struct {
    uint32_t main_offset;
    uint32_t launch_offset;
    uint32_t geom_off;
-   uint8_t local[3];
+   uint16_t local[3];
    uint8_t resource_count;
    uint8_t resource_binding[8];
    uint64_t resource_va[8];

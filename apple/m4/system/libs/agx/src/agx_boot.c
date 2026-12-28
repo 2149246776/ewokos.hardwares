@@ -9,8 +9,9 @@
 #include "agx_boot_blobs.h"
 #include "agx_shaders_gen.h"
 #include "agx_fs_shaders_gen.h"
+#include "agx_kllm_shaders_gen.h"
 
-#define AGX_SHADER_TOTAL (AGX_SHADER_COUNT + AGX_FS_SHADER_COUNT)
+#define AGX_SHADER_TOTAL (AGX_SHADER_COUNT + AGX_FS_SHADER_COUNT + AGX_KLLM_SHADER_COUNT)
 
 static const agx_shader_desc_t *agx_shader_desc(uint32_t id)
 {
@@ -19,6 +20,9 @@ static const agx_shader_desc_t *agx_shader_desc(uint32_t id)
     id -= AGX_SHADER_COUNT;
     if (id < AGX_FS_SHADER_COUNT)
         return &agx_fs_shaders[id];
+    id -= AGX_FS_SHADER_COUNT;
+    if (id < AGX_KLLM_SHADER_COUNT)
+        return &agx_kllm_shaders[id];
     return NULL;
 }
 
@@ -1072,7 +1076,7 @@ static int agx_setup_compute_vm(void) {
     g_cdm_cpu = alloc_user_region(CJ_CDM_VA, 0x4000U, PTE_GPU_SHARED_RW);
     if (!g_cdm_cpu)
         return -1;
-    g_params_cpu = alloc_user_region(AGX_PARAMS_VA, 0x4000U, PTE_GPU_SHARED_RW);
+    g_params_cpu = alloc_user_region(AGX_PARAMS_VA, 0x10000U, PTE_GPU_SHARED_RW);
     if (!g_params_cpu)
         return -1;
     g_data_cpu = alloc_user_region(CJ_DATA_VA, 0x4000U, PTE_GPU_SHARED_RW);
@@ -1083,7 +1087,7 @@ static int agx_setup_compute_vm(void) {
         return -1;
 
     memset(g_cdm_cpu, 0, 0x4000U);
-    memset(g_params_cpu, 0, 0x4000U);
+    memset(g_params_cpu, 0, 0x10000U);
     memset(g_data_cpu, 0, 0x4000U);
     memset(g_code_cpu, 0, AGX_CODE_SIZE);
     agx_build_shared_header(g_code_cpu);
@@ -1762,7 +1766,7 @@ static int agx_dispatch_jobs(const struct agx_job* jobs, uint32_t count,
      * compositing.  Cover the normal ~340us single-dispatch latency with a
      * bounded 640us spin, then park on scheduler ticks so long raster jobs
      * (5K scanout copies, HUD) do not burn a core while the GPU runs. */
-    for (int i = 0; i < 6000; i++) {
+    for (int i = 0; i < 60000; i++) {
         if (i == 0 || (i & 3) == 0) {
             agx_mbox_service(g_asc_reg);
             agx_drain_fw_events(0);
@@ -1776,6 +1780,256 @@ static int agx_dispatch_jobs(const struct agx_job* jobs, uint32_t count,
          * completion stamp. The M4 tick runs at 8192Hz, so a 1us request
          * costs zero CPU and wakes within ~122us; keeping the old 640us
          * usleep(10) spin burned ~40% of a core at compositor frame rates. */
+        syscall1(SYS_USLEEP, 1);
+    }
+    if (!done) {
+        klog("agx: dispatch timeout shader=%s target=0x%x cur=0x%x\n",
+                sds[0]->name, stamp, cur);
+        klog("agx: state fwstamp=0x%x ptrs=%u/%u/%u notif=%u/%u/%u cons=%u done=%u prod=%u ev=%u/%u mbox a2i=0x%x i2a=0x%x\n",
+                read_fw_u32(CJ_STAMP_VA),
+                read_fw_u32(CJ_PTRS_VA),
+                read_fw_u32(CJ_PTRS_VA + 0x30U),
+                read_fw_u32(CJ_PTRS_VA + 0x40U),
+                read_fw_u32(CJ_NOTIFIER_VA + 0x08U),
+                read_fw_u32(CJ_NOTIFIER_VA + 0x0cU),
+                read_fw_u32(CJ_NOTIFIER_VA + 0x94U),
+                r32(g_sgx_reg, SGX_CHANNEL_CONS_BASE + CJ_OUTER_CONS_OFF),
+                r32(g_sgx_reg, SGX_CHANNEL_CONS_BASE + CJ_OUTER_CONS_OFF + 8U),
+                r32(g_sgx_reg, SGX_CHANNEL_PROD_BASE + CJ_OUTER_PROD_OFF),
+                read_fw_u32(FW_EVENT_STATE_VA),
+                read_fw_u32(FW_EVENT_STATE_VA + 0x20U),
+                r32(g_asc_reg, ASC_A2I_CONTROL), r32(g_asc_reg, ASC_I2A_CONTROL));
+        g_agx_wedged = 1;
+        return AGX_ERR_TIMEOUT;
+    }
+    return AGX_OK;
+}
+
+
+/* ---- Batched kllm dispatches (many launches in one firmware Work) ------- */
+#define AGX_KLLM_DYN_LAUNCH_BASE 0xf2500u
+#define AGX_KLLM_DYN_LAUNCH_STRIDE 0x100u
+#define AGX_KLLM_MAX_JOBS 195u
+#define AGX_KLLM_GEOM_BASE 0x100u
+#define AGX_KLLM_GEOM_STRIDE 0x20u
+#define AGX_KLLM_PARAM_PAGE 0x10000u
+static int g_kllm_tlb_dirty;
+
+/* A compute launch blob ends in an optional relative branch to the shader
+ * preamble (10 bytes) followed by the 4-byte STOP. Relocate that branch when
+ * the blob is copied to a different code offset. */
+static void agx_relocate_launch_branch(uint8_t* lp, uint32_t size, int64_t delta) {
+    if (!lp || size < 14u)
+        return;
+    uint8_t* br = lp + size - 14u;
+    if (br[0] != 0x0fu || br[2] != 0x54u)
+        return;
+    int64_t disp = 0;
+    for (unsigned i = 0; i < 6; i++)
+        disp |= (int64_t)br[3 + i] << (8 * i);
+    if (disp & (1LL << 47))
+        disp -= (1LL << 48);
+    disp -= delta;
+    for (unsigned i = 0; i < 6; i++)
+        br[3 + i] = (uint8_t)((uint64_t)disp >> (8 * i));
+}
+
+int agx_kllm_map(uint64_t va, uint64_t phy, uint32_t bytes) {
+    if (!g_agx_ready || bytes == 0 || (va & AGX_PAGE_MASK) ||
+            (phy & AGX_PAGE_MASK) || va >= (1ULL << 42))
+        return AGX_ERR_FAILED;
+    if ((va & AGX_PTE_ADDR_MASK) != va || (phy & ~AGX_PTE_ADDR_MASK))
+        return AGX_ERR_FAILED;
+    uint64_t len = ((uint64_t)bytes + AGX_PAGE_MASK) & ~AGX_PAGE_MASK;
+    if (map_range(g_user_root, 0, va, phy, len, PTE_GPU_SHARED_RW, 1) != 0)
+        return AGX_ERR_FAILED;
+    g_kllm_tlb_dirty = 1;
+    return AGX_OK;
+}
+
+void agx_kllm_flush(void) {
+    if (!g_kllm_tlb_dirty)
+        return;
+    agx_tlbi_asid(CJ_ASID);
+    dsb_sy();
+    g_kllm_tlb_dirty = 0;
+}
+
+int agx_dispatch_kllm(const struct agx_kjob* jobs, uint32_t count) {
+    if (!g_agx_ready || g_agx_wedged)
+        return g_agx_wedged ? AGX_ERR_TIMEOUT : AGX_ERR_FAILED;
+    if (!jobs || count == 0 || count > AGX_KLLM_MAX_JOBS)
+        return AGX_ERR_FAILED;
+    if (g_kllm_tlb_dirty)
+        agx_kllm_flush();
+
+    static uint32_t tgs[AGX_KLLM_MAX_JOBS][3];
+    static uint32_t lcs[AGX_KLLM_MAX_JOBS][3];
+    static uint32_t goffs[AGX_KLLM_MAX_JOBS];
+    static uint32_t loffs[AGX_KLLM_MAX_JOBS];
+    static const agx_shader_desc_t* sds[AGX_KLLM_MAX_JOBS];
+    uint32_t param_off = 0;
+    for (uint32_t j = 0; j < count; j++) {
+        int id = jobs[j].shader_id;
+        if (id < 0 || id >= AGX_SHADER_TOTAL)
+            return AGX_ERR_FAILED;
+        if (jobs[j].gx == 0 || jobs[j].gy == 0 || jobs[j].gz == 0)
+            return AGX_ERR_FAILED;
+        const agx_shader_desc_t* sd = agx_shader_desc((uint32_t)id);
+        uint32_t lx = sd->local[0], ly = sd->local[1], lz = sd->local[2];
+        if (!lx || !ly || !lz || lx * ly * lz > 1024u)
+            return AGX_ERR_FAILED;
+        uint32_t poff = param_off;
+        uint32_t psz = jobs[j].params_size;
+        if (psz > 256u || psz > AGX_KLLM_PARAM_PAGE - poff)
+            return AGX_ERR_FAILED;
+        if (psz && !jobs[j].params)
+            return AGX_ERR_FAILED;
+        if (psz)
+            memcpy(g_params_cpu + poff, jobs[j].params, psz);
+        param_off = (poff + psz + 255u) & ~255u;
+        uint32_t join_size = sd->launch_size;
+        uint32_t loff = AGX_KLLM_DYN_LAUNCH_BASE + j * AGX_KLLM_DYN_LAUNCH_STRIDE;
+        if ((loff & 63u) || loff + join_size > AGX_CODE_SIZE)
+            return AGX_ERR_FAILED;
+        uint32_t goff = AGX_KLLM_GEOM_BASE + j * AGX_KLLM_GEOM_STRIDE;
+        goffs[j] = goff;
+        loffs[j] = loff;
+        sds[j] = sd;
+        lcs[j][0] = lx; lcs[j][1] = ly; lcs[j][2] = lz;
+        tgs[j][0] = jobs[j].gx * lx;
+        tgs[j][1] = jobs[j].gy * ly;
+        tgs[j][2] = jobs[j].gz * lz;
+        uint8_t* lp = g_code_cpu + loff;
+        memcpy(lp, sd->launch, join_size);
+        agx_relocate_launch_branch(lp, join_size,
+                (int64_t)loff - (int64_t)sd->launch_offset);
+        uint64_t gva = CJ_DATA_VA + goff;
+        agx_encode_literal32(lp + 16u, 18u, (uint32_t)gva);
+        agx_encode_literal32(lp + 24u, 19u, (uint32_t)(gva >> 32));
+        for (unsigned i = 0; i < sd->resource_count && i < 8; i++) {
+            unsigned b = sd->resource_binding[i];
+            uint64_t va = b == 3u ? (AGX_PARAMS_VA + poff) : jobs[j].res_va[b];
+            if (!va)
+                return AGX_ERR_FAILED;
+            unsigned low_w = 2u + 2u * i;
+            agx_encode_literal32(lp + 16u + 8u * low_w, 18u + low_w,
+                    (uint32_t)va);
+            agx_encode_literal32(lp + 16u + 8u * (low_w + 1u),
+                    18u + low_w + 1u, (uint32_t)(va >> 32));
+        }
+    }
+    (void)agx_patch_launch_resources;
+
+    uint32_t seq = g_job_count + 1u;
+    uint32_t stamp = 0x100u * seq;
+    uint32_t identity = 0x220u + seq;
+    agx_drain_fw_events(0);
+
+    memcpy(g_work_buf, agx_cjob_work, sizeof(g_work_buf));
+    mput32(g_work_buf + 0x004U, seq);
+    mput32(g_work_buf + 0x810U, stamp);
+    mput32(g_work_buf + 0x820U, identity);
+    mput32(g_work_buf + 0x828U, seq - 1u);
+    memcpy(g_ms_buf, agx_cjob_microseq, sizeof(g_ms_buf));
+    mput32(g_ms_buf + 0x034U, seq);
+    mput32(g_ms_buf + 0x050U, identity);
+    mput32(g_ms_buf + 0x1b0U, seq);
+    mput32(g_ms_buf + 0x200U, identity);
+    mput32(g_ms_buf + 0x250U, identity);
+    mput32(g_ms_buf + 0x27cU, identity);
+    mput32(g_ms_buf + 0x28cU, stamp);
+
+    if (!g_fw_cache_ok && fw_cache_targets() != 0) {
+        g_agx_wedged = 1;
+        return AGX_ERR_FAILED;
+    }
+    memcpy(g_fw_work_p, g_work_buf, sizeof(g_work_buf));
+    memcpy(g_fw_ms_p, g_ms_buf, sizeof(g_ms_buf));
+    fw_w32(g_fw_notif_p, 0x08U, seq);
+    fw_w32(g_fw_notif_p, 0x0cU, 0);
+    fw_w32(g_fw_priv_p, 0x100U, 1);
+    fw_w32(g_fw_stamp_p, 0x80U, stamp - 0x100u);
+    fw_w32(g_fw_aux_p, 0, seq);
+    if (g_save_cpu)
+        memset(g_save_cpu, 0, 0x4000U);
+    if (g_marker_cpu)
+        memset(g_marker_cpu, 0, 0x4000U);
+    fw_w32(g_fw_priv_p, 0x200U, 0);
+    fw_w32(g_fw_priv_p, 0x208U, 0);
+
+    /* Header table (unused by literal-root compute launches) plus per-job
+     * geometry words: group counts for x/y/z. */
+    memset(g_cdm_cpu, 0, (size_t)count * 0x2cU + 16u);
+    memset(g_data_cpu, 0, 0x100U);
+    mput64(g_data_cpu, CJ_DATA_VA + goffs[0]);
+    for (unsigned i = 0; i < sds[0]->resource_count && i < 8; i++) {
+        unsigned b = sds[0]->resource_binding[i];
+        uint64_t va = b == 3u ? (AGX_PARAMS_VA) : jobs[0].res_va[b];
+        mput64(g_data_cpu + (1 + i) * 8, va);
+    }
+    for (uint32_t j = 0; j < count; j++) {
+        uint8_t* gd = g_data_cpu + goffs[j];
+        mput32(gd + 0x0U, jobs[j].gx);
+        mput32(gd + 0x4U, jobs[j].gy);
+        mput32(gd + 0x8U, jobs[j].gz);
+        uint8_t* rec = g_cdm_cpu + (size_t)j * 0x2cU;
+        uint64_t launch_va = (1ULL << 40) + loffs[j];
+        uint64_t shader = ((launch_va >> 6) & 0xffffffffULL) |
+                          ((0x40000000ULL | (launch_va >> 40)) << 32);
+        mput32(rec + 0x00U, 0x00880000u);
+        mput32(rec + 0x04U, 0x01000040u);
+        mput64(rec + 0x08U, shader);
+        mput32(rec + 0x10U, tgs[j][0]);
+        mput32(rec + 0x14U, tgs[j][1]);
+        mput32(rec + 0x18U, tgs[j][2]);
+        mput32(rec + 0x1cU, lcs[j][0]);
+        mput32(rec + 0x20U, lcs[j][1]);
+        mput32(rec + 0x24U, lcs[j][2]);
+        mput32(rec + 0x28U, (j + 1u < count) ? 0x60000160u : 0x600fffffu);
+    }
+    mput32(g_cdm_cpu + (size_t)count * 0x2cU, 0x40000000u);
+    mput32(g_cdm_cpu + (size_t)count * 0x2cU + 4u, 0);
+    dsb_sy();
+
+    uint32_t first = g_head;
+    uint32_t new_head = (first + 1u) % 0x500u;
+    uint32_t epoch = g_epoch;
+    uint32_t slot = epoch & 0xffu;
+    fw_w32(g_fw_ptrs_p, 0x40U, new_head);
+    fw_w64(g_fw_ring_p, first * 8u, CJ_WORK_VA);
+    uint8_t outer[24];
+    memset(outer, 0, sizeof(outer));
+    mput64(outer + 0, seq);
+    mput64(outer + 8, CJ_Q_VA);
+    mput32(outer + 16, 2);
+    mput32(outer + 20, new_head | (0x22u << 16) |
+            ((seq == 1u) ? (1u << 24) : 0u));
+    memcpy(g_fw_outer_p + (uint64_t)slot * 0x18u, outer, sizeof(outer));
+    dsb_sy();
+    g_head = new_head;
+    g_epoch = (epoch + 1u) & 0xffu;
+    g_job_count = seq;
+
+    w32(g_sgx_reg, SGX_CHANNEL_PROD_BASE + CJ_OUTER_PROD_OFF, g_epoch);
+    if (mbox_send(g_asc_reg, 0x008300000000000aULL, 0x21) != 0) {
+        g_agx_wedged = 1;
+        return AGX_ERR_FAILED;
+    }
+    if (!g_stamp_reg)
+        g_stamp_reg = (volatile uint32_t*)(void*)(g_fw_stamp_p + 0x80U);
+    int done = 0;
+    uint32_t cur = 0;
+    for (int i = 0; i < 60000; i++) {
+        if (i == 0 || (i & 3) == 0) {
+            agx_mbox_service(g_asc_reg);
+            agx_drain_fw_events(0);
+        }
+        cur = g_stamp_reg ? *g_stamp_reg : read_fw_u32(CJ_STAMP_VA + 0x80U);
+        if ((uint32_t)(cur - stamp) < 0x80000000u) {
+            done = 1;
+            break;
+        }
         syscall1(SYS_USLEEP, 1);
     }
     if (!done) {
@@ -1816,6 +2070,18 @@ int agx_dispatch_batch(const struct agx_job* jobs, uint32_t count) {
 
 int agx_ready(void) {
     return g_agx_ready && !g_agx_wedged;
+}
+
+uint32_t agx_fw_bundle_read32(uint32_t offset) {
+    if (!g_agx_ready || offset > 0x20000u - 4u)
+        return 0xffffffffu;
+    return read_fw_u32(BUNDLE_ADDRESS + offset);
+}
+
+uint32_t agx_sgx_read32(uint32_t offset) {
+    if (!g_sgx_reg || offset > APPLE_M4_GPU_SGX_SIZE - 4u)
+        return 0xffffffffu;
+    return r32(g_sgx_reg, offset);
 }
 
 int agx_upload_initdata(uint64_t asc, uint64_t sgx) {

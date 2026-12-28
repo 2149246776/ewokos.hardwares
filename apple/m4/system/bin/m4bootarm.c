@@ -1,7 +1,6 @@
 #include <apple_m4_platform.h>
 #include <bsp/bsp_nvme.h>
 #include <ewoksys/klog.h>
-#include <ewoksys/proc.h>
 #include <ewoksys/syscall.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -348,7 +347,7 @@ static int write_control_file(const char* path, const char* text) {
     return n == len ? 0 : -1;
 }
 
-static int run_client(const char* cmd, int reboot_now) {
+static int run_client(const char* cmd) {
     int ready = 0;
     for (int i = 0; i < 150; i++) {
         if (access("/tmp/boot_daemon_ready", F_OK) == 0) {
@@ -383,21 +382,16 @@ static int run_client(const char* cmd, int reboot_now) {
         printf("m4bootarm: request update failed\n");
         return 1;
     }
-    printf("m4bootarm: request cleared for Linux boot\n");
-    if (reboot_now) {
-        proc_exec("/bin/reboot");
-        printf("m4bootarm: reboot exec failed\n");
-        return 1;
-    }
+    printf("m4bootarm: request cleared for next boot\n");
     return 0;
 }
 
 int main(int argc, char** argv) {
     if (argc > 1) {
         if (strcmp(argv[1], "clear") == 0)
-            return run_client("clear\n", 0);
-        if (strcmp(argv[1], "linux") == 0)
-            return run_client("linux\n", 1);
+            return run_client("clear\n");
+        printf("usage: m4bootarm [clear]\n");
+        return 1;
     }
     int ready = 0;
     for (int i = 0; i < 120; i++) {
@@ -446,13 +440,12 @@ int main(int argc, char** argv) {
             }
             unlink("/tmp/boot_mark_cmd");
             int ok = 0;
-            if (strncmp(cmd, "clear", 5) == 0 ||
-                    strncmp(cmd, "linux", 5) == 0) {
+            if (strncmp(cmd, "clear", 5) == 0) {
                 static const char cleared[8] = {'c','l','e','a','r','e','d','\n'};
                 ok = write_request(&v, cleared, sizeof(cleared)) == 0;
                 if (ok)
                     unlink("/tmp/boot_default");
-                slog(ok ? "m4bootarm: request cleared for Linux boot\n"
+                slog(ok ? "m4bootarm: request cleared for next boot\n"
                         : "m4bootarm: failed to clear request\n");
             }
             (void)write_control_file("/tmp/boot_mark_ack", ok ? "ok\n" : "fail\n");
