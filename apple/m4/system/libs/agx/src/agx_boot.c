@@ -13,6 +13,14 @@
 
 #define AGX_SHADER_TOTAL (AGX_SHADER_COUNT + AGX_FS_SHADER_COUNT + AGX_KLLM_SHADER_COUNT)
 
+/* Dynamically registered compute shaders (agx_shader_register, kuda m4 BSP):
+ * ids continue after the static tables. Descs point into g_code_cpu, so a
+ * registered shader owns its code slots for the driver's lifetime. */
+#define AGX_DYN_SHADER_MAX 64u
+static agx_shader_desc_t g_dyn_shaders[AGX_DYN_SHADER_MAX];
+static char g_dyn_names[AGX_DYN_SHADER_MAX][64];
+static uint32_t g_dyn_count;
+
 static const agx_shader_desc_t *agx_shader_desc(uint32_t id)
 {
     if (id < AGX_SHADER_COUNT)
@@ -23,6 +31,9 @@ static const agx_shader_desc_t *agx_shader_desc(uint32_t id)
     id -= AGX_FS_SHADER_COUNT;
     if (id < AGX_KLLM_SHADER_COUNT)
         return &agx_kllm_shaders[id];
+    id -= AGX_KLLM_SHADER_COUNT;
+    if (id < g_dyn_count)
+        return &g_dyn_shaders[id];
     return NULL;
 }
 
@@ -977,9 +988,13 @@ static void agx_drain_fw_events(int verbose) {
             read_fw_u32(FW_EVENT_RING_VA + (uint64_t)cur * 0x48U);
         if (verbose)
             klog("agx: fw event[%u] kind=%u\n", cur, kind);
-        if (kind == 0 || kind == 4)
+        if (kind == 0 || kind == 4) {
             klog("agx: fw %s event kind=%u cur=%u\n",
                     kind == 0 ? "fault" : "timeout", kind, cur);
+            /* mirror to /dev/log: UART klog is unreadable over ssh */
+            slog("agx: fw %s event kind=%u cur=%u\n",
+                    kind == 0 ? "fault" : "timeout", kind, cur);
+        }
         else if (kind != 1 && kind != 13 && kind != 6 && kind != 7 &&
                 unknown_logged < 8) {
             klog("agx: fw event kind=%u cur=%u\n", kind, cur);
@@ -1629,7 +1644,7 @@ static int agx_dispatch_jobs(const struct agx_job* jobs, uint32_t count,
     const agx_shader_desc_t* sds[3];
     for (uint32_t j = 0; j < count; j++) {
         int id = jobs[j].shader_id;
-        if (id < 0 || id >= AGX_SHADER_TOTAL)
+        if (id < 0 || id >= (int)(AGX_SHADER_TOTAL + g_dyn_count))
             return AGX_ERR_FAILED;
         if (jobs[j].gx == 0 || jobs[j].gy == 0 || jobs[j].gz == 0)
             return AGX_ERR_FAILED;
@@ -1834,6 +1849,203 @@ static void agx_relocate_launch_branch(uint8_t* lp, uint32_t size, int64_t delta
         br[3 + i] = (uint8_t)((uint64_t)disp >> (8 * i));
 }
 
+/* ---- Dynamic compute shader registration (kuda m4 BSP) ---------------- */
+
+/* 64B-granularity occupancy of the code region, built lazily from the shared
+ * header, every static desc (entry block + main + launch) and the kllm
+ * dynamic launch window; dynamic allocations mark it as they go. */
+static uint8_t g_code_used[AGX_CODE_SIZE / 64u];
+static int g_code_occ_built;
+
+static void agx_code_mark(uint32_t off, uint32_t size) {
+    uint32_t first = off / 64u;
+    uint32_t last = (off + size + 63u) / 64u;
+    for (uint32_t u = first; u < last && u < AGX_CODE_SIZE / 64u; u++)
+        g_code_used[u] = 1;
+}
+
+/* rollback of a mark applied to a run agx_code_find reported free */
+static void agx_code_unmark(uint32_t off, uint32_t size) {
+    uint32_t first = off / 64u;
+    uint32_t last = (off + size + 63u) / 64u;
+    for (uint32_t u = first; u < last && u < AGX_CODE_SIZE / 64u; u++)
+        g_code_used[u] = 0;
+}
+
+static void agx_code_occ_build(void) {
+    if (g_code_occ_built)
+        return;
+    agx_code_mark(0, 0x340u);   /* shared header + helper tables */
+    for (unsigned i = 0; i < AGX_SHADER_TOTAL; i++) {
+        const agx_shader_desc_t* sd = agx_shader_desc(i);
+        agx_code_mark(sd->entry_offset - 0x80u, 0xc0u);
+        agx_code_mark(sd->main_offset, sd->main_size);
+        agx_code_mark(sd->launch_offset, sd->launch_size);
+    }
+    agx_code_mark(AGX_KLLM_DYN_LAUNCH_BASE,
+            AGX_KLLM_MAX_JOBS * AGX_KLLM_DYN_LAUNCH_STRIDE);
+    g_code_occ_built = 1;
+}
+
+/* first-fit run of n free 64B units inside [lo, hi); returns the byte offset
+ * or UINT32_MAX. Marks nothing: the caller commits after all slots fit. */
+static uint32_t agx_code_find(uint32_t lo, uint32_t hi, uint32_t n) {
+    uint32_t run = 0, start = lo / 64u;
+    for (uint32_t u = lo / 64u; u < hi / 64u; u++) {
+        if (g_code_used[u]) {
+            run = 0;
+            start = u + 1u;
+            continue;
+        }
+        if (++run == n)
+            return start * 64u;
+    }
+    return UINT32_MAX;
+}
+
+int agx_shader_register(const struct agx_compute_shader *cs) {
+    if (!g_agx_ready || g_agx_wedged || !g_code_cpu || !cs ||
+            !cs->main || !cs->main_size || !cs->launch ||
+            cs->launch_size == 0 ||
+            cs->launch_size > AGX_KLLM_DYN_LAUNCH_STRIDE ||
+            cs->resource_count > 7u || g_dyn_count >= AGX_DYN_SHADER_MAX)
+        return AGX_ERR_FAILED;
+    uint32_t lx = cs->local[0], ly = cs->local[1], lz = cs->local[2];
+    if (!lx || !ly || !lz || lx * ly * lz > 1024u)
+        return AGX_ERR_FAILED;
+    for (unsigned i = 0; i < cs->resource_count; i++)
+        if (cs->resource_binding[i] > 7u)
+            return AGX_ERR_FAILED;
+    /* the launch must be the m4_blob branch form: the entry word sits at
+     * body+8 (body = end of the (4+2N)*8 literal region), zero placeholder,
+     * and the blob ends in a 10B relative branch (0f 00 54 + 48-bit disp)
+     * followed by STOP. The branch is the control transfer into the shader;
+     * a branchless launch STOPs and the job never retires (device-verified). */
+    uint32_t body = (4u + 2u * cs->resource_count) * 8u;
+    if (body + 28u + (2u * cs->resource_count + 2u) * 4u + 14u !=
+            cs->launch_size ||
+            cs->launch[body + 8u] != 0x77u || cs->launch[body + 9u] != 0x01u ||
+            cs->launch[body + 15u] != 0x02u)
+        return AGX_ERR_FAILED;
+    const uint8_t* cbr = cs->launch + cs->launch_size - 14u;
+    if (cbr[0] != 0x0fu || cbr[2] != 0x54u)
+        return AGX_ERR_FAILED;
+
+    agx_code_occ_build();
+    /* entry block: 0xc0 bytes, the branch point (entry = blk+0x80) must fit
+     * the launch entry word's 9-bit 64B-unit field (entry < 0x8000). Slots
+     * are found and marked one at a time so they cannot overlap; a failed
+     * search rolls the earlier marks back. */
+    uint32_t blk = agx_code_find(0x340u, 0x7f80u, 3u);
+    if (blk == UINT32_MAX)
+        goto full;
+    agx_code_mark(blk, 0xc0u);
+    uint32_t main_off = agx_code_find(0x340u, AGX_CODE_SIZE,
+            (cs->main_size + 63u) / 64u);
+    if (main_off == UINT32_MAX) {
+        agx_code_unmark(blk, 0xc0u);
+        goto full;
+    }
+    agx_code_mark(main_off, cs->main_size);
+    uint32_t launch_off = agx_code_find(0x340u, AGX_CODE_SIZE,
+            (cs->launch_size + 63u) / 64u);
+    if (launch_off == UINT32_MAX) {
+        agx_code_unmark(blk, 0xc0u);
+        agx_code_unmark(main_off, cs->main_size);
+        goto full;
+    }
+    agx_code_mark(launch_off, cs->launch_size);
+    uint32_t entry = blk + 0x80u;
+
+    agx_build_entry_block(g_code_cpu + blk, entry, main_off);
+    memcpy(g_code_cpu + main_off, cs->main, cs->main_size);
+    uint8_t* lp = g_code_cpu + launch_off;
+    memcpy(lp, cs->launch, cs->launch_size);
+    uint32_t u = entry >> 6;
+    lp[body + 10u] = (uint8_t)(0x2au | ((u & 1u) << 7));
+    lp[body + 11u] = (uint8_t)(u >> 1);
+    /* point the trailing branch at the main's per-threadgroup preamble
+     * (main_off + code_entry; code_entry is the preamble offset the packer
+     * appended after the per-thread main, or a reference main's own preamble).
+     * disp is relative to the branch instruction address;
+     * agx_relocate_launch_branch keeps it correct when the blob is copied to
+     * the dynamic launch window per dispatch. */
+    int64_t bdisp = (int64_t)main_off + (int64_t)cs->code_entry -
+        ((int64_t)launch_off + (int64_t)cs->launch_size - 14);
+    uint8_t* lbr = lp + cs->launch_size - 14u;
+    for (unsigned i = 0; i < 6; i++)
+        lbr[3 + i] = (uint8_t)((uint64_t)bdisp >> (8 * i));
+    dsb_sy();
+
+    agx_shader_desc_t* sd = &g_dyn_shaders[g_dyn_count];
+    memset(sd, 0, sizeof(*sd));
+    strncpy(g_dyn_names[g_dyn_count], cs->name ? cs->name : "dyn",
+            sizeof(g_dyn_names[0]) - 1u);
+    g_dyn_names[g_dyn_count][sizeof(g_dyn_names[0]) - 1u] = '\0';
+    sd->name = g_dyn_names[g_dyn_count];
+    sd->main = g_code_cpu + main_off;
+    sd->main_size = cs->main_size;
+    sd->launch = lp;
+    sd->launch_size = cs->launch_size;
+    sd->entry_offset = entry;
+    sd->main_offset = main_off;
+    sd->launch_offset = launch_off;
+    sd->geom_off = 0xc0u;   /* kllm dispatches carry per-job geometry */
+    sd->local[0] = (uint16_t)lx;
+    sd->local[1] = (uint16_t)ly;
+    sd->local[2] = (uint16_t)lz;
+    sd->resource_count = cs->resource_count;
+    memcpy(sd->resource_binding, cs->resource_binding,
+            cs->resource_count);
+    int id = (int)(AGX_SHADER_TOTAL + g_dyn_count);
+    g_dyn_count++;
+    klog("agx: shader %s registered id=%d entry=0x%x main=0x%x launch=0x%x\n",
+            sd->name, id, entry, main_off, launch_off);
+    return id;
+full:
+    klog("agx: shader register %s: code region full\n",
+            cs->name ? cs->name : "?");
+    return AGX_ERR_FAILED;
+}
+
+int agx_shader_register_reference(uint32_t static_id) {
+    if (static_id >= AGX_SHADER_TOTAL)
+        return AGX_ERR_FAILED;
+    const agx_shader_desc_t* sd = agx_shader_desc(static_id);
+    /* recover the per-thread code entry (preamble size) from the reference
+     * launch's baked trailing branch: target = branch_addr + disp */
+    uint32_t code_entry = 0;
+    if (sd->launch_size >= 14u) {
+        const uint8_t* br = sd->launch + sd->launch_size - 14u;
+        if (br[0] == 0x0fu && br[2] == 0x54u) {
+            int64_t disp = 0;
+            for (unsigned i = 0; i < 6; i++)
+                disp |= (int64_t)br[3 + i] << (8 * i);
+            if (disp & (1LL << 47))
+                disp -= (1LL << 48);
+            int64_t target = (int64_t)sd->launch_offset +
+                (int64_t)(sd->launch_size - 14u) + disp;
+            int64_t ce = target - (int64_t)sd->main_offset;
+            if (ce >= 0 && ce < (int64_t)sd->main_size)
+                code_entry = (uint32_t)ce;
+        }
+    }
+    struct agx_compute_shader cs;
+    memset(&cs, 0, sizeof(cs));
+    cs.name = sd->name;
+    cs.main = sd->main;
+    cs.main_size = sd->main_size;
+    cs.launch = sd->launch;
+    cs.launch_size = sd->launch_size;
+    cs.local[0] = sd->local[0];
+    cs.local[1] = sd->local[1];
+    cs.local[2] = sd->local[2];
+    cs.resource_count = sd->resource_count;
+    memcpy(cs.resource_binding, sd->resource_binding, sd->resource_count);
+    cs.code_entry = code_entry;
+    return agx_shader_register(&cs);
+}
+
 int agx_kllm_map(uint64_t va, uint64_t phy, uint32_t bytes) {
     if (!g_agx_ready || bytes == 0 || (va & AGX_PAGE_MASK) ||
             (phy & AGX_PAGE_MASK) || va >= (1ULL << 42))
@@ -1871,7 +2083,7 @@ int agx_dispatch_kllm(const struct agx_kjob* jobs, uint32_t count) {
     uint32_t param_off = 0;
     for (uint32_t j = 0; j < count; j++) {
         int id = jobs[j].shader_id;
-        if (id < 0 || id >= AGX_SHADER_TOTAL)
+        if (id < 0 || id >= (int)(AGX_SHADER_TOTAL + g_dyn_count))
             return AGX_ERR_FAILED;
         if (jobs[j].gx == 0 || jobs[j].gy == 0 || jobs[j].gz == 0)
             return AGX_ERR_FAILED;
@@ -2049,6 +2261,15 @@ int agx_dispatch_kllm(const struct agx_kjob* jobs, uint32_t count) {
                 read_fw_u32(FW_EVENT_STATE_VA),
                 read_fw_u32(FW_EVENT_STATE_VA + 0x20U),
                 r32(g_asc_reg, ASC_A2I_CONTROL), r32(g_asc_reg, ASC_I2A_CONTROL));
+        /* mirror to /dev/log: UART klog is unreadable over ssh */
+        slog("agx: kllm timeout shader=%s target=0x%x cur=0x%x fwstamp=0x%x "
+                "cons=%u done=%u prod=%u ev=%u/%u\n",
+                sds[0]->name, stamp, cur, read_fw_u32(CJ_STAMP_VA),
+                r32(g_sgx_reg, SGX_CHANNEL_CONS_BASE + CJ_OUTER_CONS_OFF),
+                r32(g_sgx_reg, SGX_CHANNEL_CONS_BASE + CJ_OUTER_CONS_OFF + 8U),
+                r32(g_sgx_reg, SGX_CHANNEL_PROD_BASE + CJ_OUTER_PROD_OFF),
+                read_fw_u32(FW_EVENT_STATE_VA),
+                read_fw_u32(FW_EVENT_STATE_VA + 0x20U));
         g_agx_wedged = 1;
         return AGX_ERR_TIMEOUT;
     }

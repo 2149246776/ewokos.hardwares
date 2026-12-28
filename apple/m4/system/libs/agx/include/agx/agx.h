@@ -196,6 +196,39 @@ int agx_kllm_map(uint64_t va, uint64_t phy, uint32_t bytes);
 void agx_kllm_flush(void);
 int agx_dispatch_kllm(const struct agx_kjob* jobs, uint32_t count);
 
+/* Dynamic compute shader registration (kuda m4 BSP, m4k images). The main
+ * is copied to a free 64B-aligned code slot; its per-thread code entry is at
+ * main + code_entry (the per-threadgroup preamble offset: the kuda m4 packer
+ * appends the minimal reference preamble after the per-thread main, which
+ * sits at offset 0; a reference main carries its own preamble likewise). The
+ * launch blob is the m4_blob branch form with a zero entry word + zero branch
+ * disp, patched here to the allocated entry block (-> main at offset 0) and
+ * code entry (-> main + code_entry, the preamble). Both are copied into free
+ * slots, so the caller's buffers need not stay alive. resource_binding follows
+ * the agx_kjob convention (binding 3 = per-job params page). Constraints:
+ * launch_size <= 256 (dynamic launch slot stride), resource_count <= 7,
+ * local x*y*z <= 1024. Returns the shader id for agx_dispatch_kllm
+ * (>= the static table total), or AGX_ERR_FAILED. */
+struct agx_compute_shader {
+	const char *name;
+	const uint8_t *main;
+	uint32_t main_size;
+	const uint8_t *launch;
+	uint32_t launch_size;
+	uint16_t local[3];
+	uint8_t resource_count;
+	uint8_t resource_binding[8];
+	uint32_t code_entry;   /* code entry offset within main (preamble size) */
+};
+int agx_shader_register(const struct agx_compute_shader *cs);
+
+/* Diagnostic: register a static reference shader (static_id < the static
+ * table total) through the dynamic registration path and return the new
+ * dynamic id. Recovers the reference main's code entry (preamble size) from
+ * its baked launch branch so the dynamic shader matches the static one.
+ * Isolates the dynamic dispatch machinery from tiny-main content. */
+int agx_shader_register_reference(uint32_t static_id);
+
 /* Live firmware bundle / SGX diagnostic register reads. */
 uint32_t agx_fw_bundle_read32(uint32_t offset);
 uint32_t agx_sgx_read32(uint32_t offset);

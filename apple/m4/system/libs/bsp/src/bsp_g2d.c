@@ -1017,6 +1017,58 @@ int32_t bsp_g2d_kllm_submit(const void* cmd, uint32_t bytes) {
 	return rc == AGX_ERR_TIMEOUT ? G2D_ERR_TIMEOUT : G2D_ERR_FAILED;
 }
 
+/* kuda m4k dynamic shader registration: the client's dma command buffer
+   carries the ABI header plus main/launch blobs; agx_shader_register copies
+   them into free code slots (the caller's buffer need not stay alive). */
+int32_t bsp_g2d_kllm_register(const void* cmd, uint32_t bytes, int32_t* shader_id) {
+	if(cmd == NULL || shader_id == NULL || bytes < sizeof(g2d_kllm_reg_cmd_t))
+		return G2D_ERR_FAILED;
+	const uint8_t* base = (const uint8_t*)cmd;
+	g2d_kllm_reg_cmd_t reg;
+	memcpy(&reg, base, sizeof(reg));
+	if(reg.magic != G2D_KLLM_REG_CMD_MAGIC || reg.total_bytes > bytes ||
+			reg.main_size == 0 || reg.launch_size == 0 ||
+			reg.code_entry == 0 || reg.code_entry >= reg.main_size ||
+			reg.launch_size > 256u ||
+			reg.resource_count == 0 || reg.resource_count > 7u ||
+			(reg.main_off & 7u) != 0 || (reg.launch_off & 7u) != 0 ||
+			reg.main_off > reg.total_bytes ||
+			reg.main_size > reg.total_bytes - reg.main_off ||
+			reg.launch_off > reg.total_bytes ||
+			reg.launch_size > reg.total_bytes - reg.launch_off ||
+			reg.name[sizeof(reg.name) - 1] != '\0')
+		return G2D_ERR_FAILED;
+	if(reg.local[0] == 0 || reg.local[1] == 0 || reg.local[2] == 0 ||
+			(uint32_t)reg.local[0] * reg.local[1] * reg.local[2] > 1024u)
+		return G2D_ERR_FAILED;
+	struct agx_compute_shader cs;
+	memset(&cs, 0, sizeof(cs));
+	cs.name = reg.name;
+	cs.main = base + reg.main_off;
+	cs.main_size = reg.main_size;
+	cs.launch = base + reg.launch_off;
+	cs.launch_size = reg.launch_size;
+	cs.code_entry = reg.code_entry;
+	cs.local[0] = reg.local[0];
+	cs.local[1] = reg.local[1];
+	cs.local[2] = reg.local[2];
+	cs.resource_count = reg.resource_count;
+	memcpy(cs.resource_binding, reg.resource_binding, reg.resource_count);
+	pthread_mutex_lock(&g_g2d_lock);
+	if(!g2d_ensure_ready()) {
+		pthread_mutex_unlock(&g_g2d_lock);
+		return G2D_ERR_NOT_SUPPORTED;
+	}
+	int id = agx_shader_register(&cs);
+	pthread_mutex_unlock(&g_g2d_lock);
+	if(id < 0) {
+		slog("m4 g2d: kllm register %s failed (code region full?)\n", reg.name);
+		return G2D_ERR_FAILED;
+	}
+	*shader_id = id;
+	return G2D_OK;
+}
+
 
 static int32_t m4_bench_kllm_unit(int argc, char** argv, char* buf, uint32_t len) {
 	(void)argc; (void)argv;
@@ -1144,6 +1196,64 @@ done:
 	snprintf(buf, len, "kllm unit: rms=%.4f silu=%.4f rope=%.4f attn=%.4f arg=%.1f max=%.4f %s\n",
 			er[0],er[1],er[2],er[3],er[4],maxerr,
 			(pass && maxerr < 0.02f) ? "PASS" : "FAIL");
+	return 0;
+}
+
+/* Isolation diagnostic: dispatch the proven reference silu_mul both statically
+   (control) and through the dynamic registration path (agx_shader_register).
+   Same main/launch bytes, same params/geometry. If static retires but dynamic
+   times out, the dynamic machinery is at fault; if both retire, the machinery
+   is sound and the tiny-main content is the suspect. */
+static int32_t m4_bench_kllm_dyn(int argc, char** argv, char* buf, uint32_t len) {
+	(void)argc; (void)argv;
+	ewokos_addr_t va = dma_alloc(0x10000u);
+	if(!va) { snprintf(buf, len, "dyn: dma_alloc failed\n"); return 0; }
+	float* mem = (float*)(uintptr_t)va;
+	pthread_mutex_lock(&g_g2d_lock);
+	if(!g2d_ensure_ready()) {
+		pthread_mutex_unlock(&g_g2d_lock);
+		dma_free(va);
+		snprintf(buf, len, "dyn: AGX unavailable\n");
+		return 0;
+	}
+	int mb = agx_buf_map(AGX_BUF_VOUT, dma_phy_addr(va), 0x10000u, 1);
+	if(mb != 0) {
+		pthread_mutex_unlock(&g_g2d_lock);
+		dma_free(va);
+		snprintf(buf, len, "dyn: map failed %d\n", mb);
+		return 0;
+	}
+	const uint64_t base_va = 0x3030000000ULL;
+	struct { uint32_t n,og,ou,oo; } sp = {64,0,64,128};
+	struct agx_kjob job;
+	float serr = 0.0f, derr = 0.0f;
+	int src = AGX_OK, drc = AGX_OK;
+	int dyn_id = agx_shader_register_reference(AGX_SHADER_KLLM_SILU_MUL);
+	/* static control */
+	for(int i=0;i<64;i++){ mem[i]=0.1f*(i-32); mem[64+i]=0.5f+0.01f*i; mem[128+i]=0.0f; }
+	memset(&job,0,sizeof(job));
+	job.shader_id=AGX_SHADER_KLLM_SILU_MUL; job.gx=1;job.gy=1;job.gz=1;
+	job.params=&sp; job.params_size=sizeof(sp); job.res_va[0]=base_va;
+	src=agx_dispatch_kllm(&job,1);
+	if(src==AGX_OK)
+		for(int i=0;i<64;i++){ double gx=0.1*(i-32),u=0.5+0.01*i; double ref=gx/(1.0+exp(-gx))*u; float e=fabsf(mem[128+i]-(float)ref); if(e>serr)serr=e; }
+	/* dynamic: same proven bytes, registered through agx_shader_register */
+	if(dyn_id >= 0) {
+		for(int i=0;i<64;i++){ mem[i]=0.1f*(i-32); mem[64+i]=0.5f+0.01f*i; mem[128+i]=0.0f; }
+		memset(&job,0,sizeof(job));
+		job.shader_id=dyn_id; job.gx=1;job.gy=1;job.gz=1;
+		job.params=&sp; job.params_size=sizeof(sp); job.res_va[0]=base_va;
+		drc=agx_dispatch_kllm(&job,1);
+		if(drc==AGX_OK)
+			for(int i=0;i<64;i++){ double gx=0.1*(i-32),u=0.5+0.01*i; double ref=gx/(1.0+exp(-gx))*u; float e=fabsf(mem[128+i]-(float)ref); if(e>derr)derr=e; }
+	}
+	agx_buf_unmap(AGX_BUF_VOUT);
+	pthread_mutex_unlock(&g_g2d_lock);
+	dma_free(va);
+	snprintf(buf, len,
+		"kllm dyn: id=%d static rc=%d err=%.6f | dynamic rc=%d err=%.6f %s\n",
+		dyn_id, src, serr, drc, derr,
+		(src==AGX_OK && drc==AGX_OK && serr<0.02f && derr<0.02f) ? "PASS" : "FAIL");
 	return 0;
 }
 
@@ -1307,6 +1417,8 @@ int32_t bsp_g2d_cmd(int argc, char** argv, char* buf, uint32_t len) {
 		if(strcmp(argv[1], "kllm") == 0) {
 			if(argc > 2 && argv[2] != NULL && strcmp(argv[2], "unit") == 0)
 				return m4_bench_kllm_unit(argc, argv, buf, len);
+			if(argc > 2 && argv[2] != NULL && strcmp(argv[2], "dyn") == 0)
+				return m4_bench_kllm_dyn(argc, argv, buf, len);
 			if(argc > 2 && argv[2] != NULL && strcmp(argv[2], "batch") == 0)
 				return m4_bench_kllm_batch(argc, argv, buf, len);
 			return m4_bench_kllm(argc, argv, buf, len);
