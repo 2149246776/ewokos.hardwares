@@ -1,12 +1,13 @@
 /*
- * Apple M4 Mac mini UEFI boot dispatcher + EwokOS loader (EFI/BOOT/BOOTAA64.EFI).
+ * Apple M4 Mac mini UEFI boot loader (EFI/BOOT/BOOTAA64.EFI).
  *
- * The Fedora GRUB image on the ESP has no chainloader module, so one-shot is
- * driven by this dispatcher instead of a GRUB chainload: when
- * \EFI\EWOKOS\request contains "ewokos" it clears that marker (so the next
- * boot falls back to Linux even if EwokOS hangs), arms the watchdog and boots
- * EwokOS; otherwise it starts the original GRUB (\EFI\BOOT\grubaa64.efi),
- * which boots the untouched default Linux configuration.
+ * Default boot is permanently EwokOS.  The optional request marker
+ * (\EFI\EWOKOS\request) selects a boot target before the marker is consumed
+ * and rewritten to "cleared\n":
+ *   - "ewokos\n" -> boot EwokOS;
+ *   - "linux\n"  -> chainload the original GRUB (\EFI\BOOT\grubaa64.efi)
+ *                    for the maintenance environment;
+ *   - absent/other -> boot EwokOS.
  *
  * On the EwokOS path:
  *   - load KERNEL.BIN and INITRAMFS.IMG from the ESP (\EFI\EWOKOS\);
@@ -16,8 +17,8 @@
  *     (77s kernel guard) with physical addresses and jump to the kernel .init
  *     entry. WD1 is never touched while UEFI MMU page tables are active.
  *
- * On any fatal error it forces a hardware reset (watchdog fallback) so the
- * cleared GRUB next_entry boots the default Linux entry again.
+ * On any fatal EwokOS error it forces a hardware reset so the next boot
+ * returns to the default EwokOS path.
  */
 #include "efi.h"
 #include "../include/apple_m4_platform.h"
@@ -356,43 +357,54 @@ static EFI_HANDLE sfs_volume_handle(void) {
     return h;
 }
 
+enum {
+    REQ_DEFAULT_EWOKOS = 0,
+    REQ_EWOKOS = 1,
+    REQ_LINUX = 2,
+};
+
 /*
- * Returns 1 only when a one-shot request was present AND successfully cleared.
- * Any failure returns 0 so the caller falls back to GRUB/Linux.
+ * Read the optional request marker and consume it on a valid match.
+ * Returns the requested boot target, or REQ_DEFAULT_EWOKOS when the marker is
+ * absent, malformed, or not writable.
  */
 static int request_take(void) {
     static EFI_GUID sfs_guid = EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID;
     EFI_HANDLE h = sfs_volume_handle();
     if (h == 0)
-        return 0;
+        return REQ_DEFAULT_EWOKOS;
     EFI_SIMPLE_FILE_SYSTEM_PROTOCOL* sfs = 0;
     if (EFI_ERROR(gBS->HandleProtocol(h, &sfs_guid, (void**)&sfs)) ||
             sfs == 0)
-        return 0;
+        return REQ_DEFAULT_EWOKOS;
     void* root = 0;
     if (EFI_ERROR(sfs->OpenVolume(sfs, &root)) || root == 0)
-        return 0;
+        return REQ_DEFAULT_EWOKOS;
     EFI_FILE_FULL* f = 0;
     if (EFI_ERROR(((EFI_FILE_FULL*)root)->Open(root, (void**)&f,
             L"\\EFI\\EWOKOS\\request", 1 /* READ */, 0)) || f == 0)
-        return 0;
+        return REQ_DEFAULT_EWOKOS;
     uint8_t buf[16];
     UINTN sz = sizeof(buf);
     EFI_STATUS st = f->Read(f, &sz, buf);
-    uint8_t extra = 0;
-    UINTN esz = sizeof(extra);
-    if (!EFI_ERROR(st) && sz == 7)
-        st = f->Read(f, &esz, &extra);
     f->Close(f);
-    if (EFI_ERROR(st) || sz != 7 || esz != 0 || !bytes_eq(buf, "ewokos\n", 7))
-        return 0;
+    if (EFI_ERROR(st))
+        return REQ_DEFAULT_EWOKOS;
 
-    /* Consume the request before booting EwokOS. */
+    int kind = REQ_DEFAULT_EWOKOS;
+    if (sz == 7 && bytes_eq(buf, "ewokos\n", 7))
+        kind = REQ_EWOKOS;
+    else if (sz == 6 && bytes_eq(buf, "linux\n", 6))
+        kind = REQ_LINUX;
+    else
+        return REQ_DEFAULT_EWOKOS;
+
+    /* Consume the request before booting so the marker is one-shot. */
     f = 0;
     if (EFI_ERROR(((EFI_FILE_FULL*)root)->Open(root, (void**)&f,
             L"\\EFI\\EWOKOS\\request", 1 | EFI_FILE_MODE_WRITE, 0)) ||
             f == 0)
-        return 0;
+        return kind;
     const char cleared[8] = {'c','l','e','a','r','e','d','\n'};
     UINTN wsz = 8;
     st = f->Write(f, &wsz, (void*)cleared);
@@ -401,22 +413,8 @@ static int request_take(void) {
     /* Flush volume metadata too: a later hard reset must observe cleared. */
     if (root)
         ((EFI_FILE_FULL*)root)->Flush(root);
-    if (EFI_ERROR(st))
-        return 0;
-
-    /* Verify it no longer says ewokos. */
-    f = 0;
-    if (EFI_ERROR(((EFI_FILE_FULL*)root)->Open(root, (void**)&f,
-            L"\\EFI\\EWOKOS\\request", 1, 0)) || f == 0)
-        return 0;
-    sz = sizeof(buf);
-    st = f->Read(f, &sz, buf);
-    f->Close(f);
-    if (EFI_ERROR(st))
-        return 0;
-    if (sz >= 7 && bytes_eq(buf, "ewokos\n", 7))
-        return 0;
-    return 1;
+    (void)st;
+    return kind;
 }
 
 static void start_grub(void) {
@@ -872,14 +870,17 @@ uint64_t efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable) {
     else
         gImageInfo = 0;
 
-    int one_shot = request_take();
-    if (!one_shot) {
-        con_puts("[am4] no one-shot request -> starting GRUB\n");
+    int req = request_take();
+    if (req == REQ_LINUX) {
+        con_puts("[am4] maintenance request -> starting GRUB\n");
         start_grub();
         fatal_reset("GRUB returned");
     }
-    con_puts("\n[am4] EwokOS boot dispatcher\n");
-    con_puts("[am4] one-shot request consumed -> EwokOS\n");
+    con_puts("\n[am4] EwokOS boot loader\n");
+    if (req == REQ_EWOKOS)
+        con_puts("[am4] ewokos request consumed -> EwokOS\n");
+    else
+        con_puts("[am4] default boot -> EwokOS\n");
 
     if (get_memory_map() != 0)
         fatal_reset("GetMemoryMap failed");

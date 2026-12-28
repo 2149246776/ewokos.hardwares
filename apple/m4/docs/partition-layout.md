@@ -22,10 +22,9 @@
 /EFI/BOOT/BOOTAA64.EFI        EwokOS UEFI 启动器（由固件环境加载）
 /EFI/EWOKOS/KERNEL.BIN        EwokOS 内核镜像
 /EFI/EWOKOS/INITRAMFS.IMG     16 MiB ext3 最小 bootstrap
-/EFI/EWOKOS/request           启动标记；内容为 "ewokos\n" 时加载 EwokOS
 ```
 
-`/EFI/BOOT` 下如原有回退引导程序，保持原样不要覆盖；启动器在 request 无匹配时转交它。启动器读取 request 后会先覆写为 `cleared\n`，需要再次进入 EwokOS 时重新写入 `ewokos\n`。
+启动器默认直接进入 EwokOS；`/EFI/BOOT` 下其他原有引导文件保持原样，不要覆盖。
 
 ## 持久 rootfs（p5 / 8 GiB ext3，卷标 `ewokos-root`）
 

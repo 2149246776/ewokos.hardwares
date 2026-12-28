@@ -132,33 +132,23 @@ fi
 sudo cp "$REPO/hardwares/apple/m4/efi/BOOTAA64.EFI" "$ESP/EFI/BOOT/BOOTAA64.EFI"
 sudo cp "$REPO/hardwares/apple/m4/efi/KERNEL.BIN" "$ESP/EFI/EWOKOS/KERNEL.BIN"
 sudo cp "$REPO/hardwares/apple/m4/efi/INITRAMFS.IMG" "$ESP/EFI/EWOKOS/INITRAMFS.IMG"
-sudo sh -c "printf 'ewokos\n' > '$ESP/EFI/EWOKOS/request'"
 
 sync
 md5 "$ESP/EFI/BOOT/BOOTAA64.EFI" "$ESP/EFI/EWOKOS/KERNEL.BIN" "$ESP/EFI/EWOKOS/INITRAMFS.IMG"
-cat "$ESP/EFI/EWOKOS/request"
 diskutil unmount "$ESP"
 ```
 
-说明：启动器在加载 EwokOS 前会清空 request；如果 `EFI/BOOT` 下保留了原有的回退引导入口，request 清空后会转交该入口。
+说明：启动器默认直接加载 EwokOS；`EFI/BOOT` 下原有其他引导文件保持不动。
 
 ## 6. 首次启动与验证
 
 1. 保持显示器/键盘连接，正常重启目标机。
-2. 固件加载 `BOOTAA64.EFI`，消费 request 后进入 EwokOS，bootstrap 挂载 NVMe ext3 rootfs 并启动持久桌面。
-3. 首次启动若在显示就绪前失败，77 秒 WD1 守卫会整机复位；此时 request 已清空，会回到回退启动路径。修复 rootfs/ESP 后从 macOS 重新写入 `request=ewokos`。
-4. 本次启动消费 request 后标记保持 `cleared\n`；需要再次启动 EwokOS 时从 macOS 重新写入。
-5. 可在 EwokOS 终端执行 `/bin/uname -a` 验证系统标识，`/bin/ps` 确认桌面相关服务存活。
+2. 固件加载 `BOOTAA64.EFI`，默认直接进入 EwokOS，bootstrap 挂载 NVMe ext3 rootfs 并启动持久桌面。
+3. 首次启动若在显示就绪前失败，77 秒 WD1 守卫会整机复位并重新进入 EwokOS；修复 rootfs/ESP 后重启即可。
+4. 可在 EwokOS 终端执行 `/bin/uname -a` 验证系统标识，`/bin/ps` 确认桌面相关服务存活。
 
-## 7. 切回 macOS / 恢复
+## 7. 进入 macOS / 恢复
 
-- 在 macOS 上重新启用 EwokOS：挂载 ESP 后重新执行
-
-  ```bash
-  sudo sh -c "printf 'ewokos\n' > '/Volumes/EWOKOS/EFI/EWOKOS/request'"
-  sync
-  diskutil unmount /Volumes/EWOKOS
-  ```
-
-- 若 ESP 写坏或需要恢复原引导程序：在 macOS 中把 `$WORK/BOOTAA64.EFI.bak` 复制回 `/EFI/BOOT/BOOTAA64.EFI`，并保持 `request` 为 `cleared\n` 或删除 request。
+- 需要进入 macOS 时，开机通过 macOS 启动选择器选择 macOS 系统卷。
+- 若 ESP 写坏或需要恢复原引导程序：在 macOS 中把 `$WORK/BOOTAA64.EFI.bak` 复制回 `/EFI/BOOT/BOOTAA64.EFI`。
 - 修改 rootfs 后必须重新制作镜像再用 `dd` 覆盖 p5，并重新运行 `e2fsck -f -n` 确认干净；不要在旧分区上增量涂抹未同步的数据块。

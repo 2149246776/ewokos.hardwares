@@ -25,9 +25,7 @@ system/     板级 BSP（libbsp、libagx、m4pglc）与用户态服务
 ## 启动链
 
 1. Apple Silicon 固件环境加载 ESP 的 `/EFI/BOOT/BOOTAA64.EFI`。
-2. `BOOTAA64.EFI` 检查 `/EFI/EWOKOS/request`：
-   - 内容为 `ewokos` 时，读取并清空 request，加载 `/EFI/EWOKOS/KERNEL.BIN` 与 `/EFI/EWOKOS/INITRAMFS.IMG`，武装 77 秒 WD1 守卫后跳转内核。
-   - 无匹配 request 时交给原有 EFI 回退程序（如果目标盘存在）。
+2. `BOOTAA64.EFI` 默认直接加载 `/EFI/EWOKOS/KERNEL.BIN` 与 `/EFI/EWOKOS/INITRAMFS.IMG`，武装 77 秒 WD1 守卫后跳转内核。
 3. `INITRAMFS.IMG` 只包含最小 bootstrap：读取 `/etc/kernel/kernel.conf` 的 `rootfs = nvme`，启动 `timerd`、`ramfsd /tmp`、`sessiond`、救援终端 `ttyd`，由 `sdfsd -n /` 挂载 NVMe ext3 分区并 `switchroot`。
 4. 持久 rootfs 的 `/etc/init.rd` 启动网络、音频、视频解码、GPU/显示、USB/蓝牙、电源管理、字体与 X 桌面。
 
@@ -60,6 +58,6 @@ make -C hardwares/apple/m4/efi bundle
 
 ## 安装与使用
 
-安装步骤见 [docs/macos-install.md](docs/macos-install.md)。每次从 EwokOS 启动前，在 macOS 或维护环境中把 ESP 的 `/EFI/EWOKOS/request` 写为 `ewokos\n`；启动器读取后会清空该标记。
+安装步骤见 [docs/macos-install.md](docs/macos-install.md)。安装完成后重启默认直接进入 EwokOS，无需额外的启动标记；需要进入 macOS 时在开机启动选择器中选择 macOS。
 
 WiFi 凭据不进入仓库：`system/drivers/wlan/network.json` 保持空模板，由部署者在本地注入。
