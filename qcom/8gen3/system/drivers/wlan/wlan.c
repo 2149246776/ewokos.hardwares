@@ -778,6 +778,11 @@ static char *wlan_cmd(vdevice_t *dev, int from_pid, int argc, char **argv, void 
 static int wlan_read(vdevice_t *dev,int fd,int pid,fsinfo_t *info,void *buf,int size,off_t off,void *p) {
     (void)dev;(void)fd;(void)pid;(void)info;(void)p;
     if (size<0) return -1;
+    /* netd consumed frames and may park on VFS_EVT_RD before the next loop
+     * pass. Re-arm the edge so frames still queued (or landing meanwhile)
+     * raise a fresh wakeup; otherwise RD latched high for the whole stream
+     * and the consumer only ran on its own timeout tick. */
+    rx_ready=0;
     return off==NETDEV_RX_BATCH_OFFSET ? wcn_net_read_batch(buf,size):wcn_net_read(buf,size);
 }
 static int wlan_write(vdevice_t *dev,int fd,int pid,fsinfo_t *info,const void *buf,int size,off_t off,void *p) {
