@@ -1,5 +1,7 @@
 # Sony PlayStation 5 Slim (CFI-2000) EwokOS port
 
+> Language: **English** | [中文](README.zh.md)
+
 Status: **porting about to start**. This directory will hold the board support
 package for an EwokOS port to the PlayStation 5 Slim (CFI-2000 series, the
 2023 6 nm "Oberon Plus" revision). Nothing here is implemented yet; the
