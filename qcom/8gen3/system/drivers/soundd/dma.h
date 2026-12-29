@@ -7,6 +7,7 @@
 #define GK_AUDIO_DMA_SID 0x0c01U
 #define GK_AUDIO_DMA_DSP_ADDR_HI (GK_AUDIO_DMA_SID & 0xfU)
 int gaokun_audio_dma_acquire(gk_audio_checkpoint_fn checkpoint);
+void gaokun_audio_dma_probe_smmu(void);
 int gaokun_audio_dma_release(void);
 void *gaokun_audio_dma_buffer(void);
 uint32_t gaokun_audio_dma_addr(void);

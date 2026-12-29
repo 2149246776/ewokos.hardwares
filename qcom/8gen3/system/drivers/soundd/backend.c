@@ -16,6 +16,7 @@
 #include "playback.h"
 #include "protocol.h"
 #include "gk_host.h"
+#include "dma.h"
 #include <qcom8gen3_adsp_pas.h>
 #include <ewoksys/dma.h>
 #include <ewoksys/syscall.h>
@@ -99,6 +100,22 @@ int audio_backend_init(void)
 {
     if (be.state == BE_FAILED) return -1;
     if (be.tx_va && be.rx_va) return 0;
+
+    /* Program the APPS-SMMU stream and build the PCM DMA buffers
+     * FIRST, before the GPR transport dma_alloc() calls below.  Reading the
+     * SMMU ID registers works at this point (verified in the standalone
+     * probe: id0=4c017ea2 id1=6000006e); doing the same read after two
+     * dma_alloc() calls (which flip direct-map attributes and flush the TLB)
+     * consistently stalled the thread and wedged the bus.  Later
+     * gaokun_audio_dma_acquire() calls see ready=1 and do no register I/O. */
+    {
+        extern void gaokun_audio_dma_probe_smmu(void);
+        static int probed;
+        if (!probed) { probed = 1; gaokun_audio_dma_probe_smmu(); }
+    }
+    if (gaokun_audio_dma_acquire(be_checkpoint) != 0)
+        slog("8gen3-snd: early audio DMA acquire failed\n");
+
     be.tx_va = dma_alloc(BE_TX_BYTES);
     be.rx_va = dma_alloc(BE_RX_BYTES);
     if (!be.tx_va || !be.rx_va) {

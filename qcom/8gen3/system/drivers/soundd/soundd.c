@@ -122,6 +122,14 @@ static struct
     uint64_t step;
 } _rs;
 static int16_t _rs_out[SND_OUT_CAPACITY * 2];
+/* Resampled output is accumulated here and only handed to the DSP as complete
+ * 8192-byte periods.  The AudioReach PCM sink is configured with an 8192-byte
+ * buffer; feeding it arbitrary shorter lengths (8000/8004/tiny resampler
+ * tails) delays buffer completions badly enough that a client's 2 s write
+ * wait expires and playback aborts.  A sub-period tail at end of stream is
+ * simply dropped when the stream is reset. */
+static uint8_t _rs_stage[GK_AUDIO_PERIOD_BYTES * 2];
+static uint32_t _rs_stage_len;
 
 static inline int snd_owner_pid(int pid)
 {
@@ -236,6 +244,7 @@ static uint32_t audio_pcm_ring_capacity_bytes(uint32_t buffer_bytes, uint32_t fr
 
 static void rs_reset(int rate)
 {
+    _rs_stage_len = 0;
     _rs.primed = false;
     _rs.rel = 0;
     _rs.prev[0] = _rs.prev[1] = 0;
@@ -462,35 +471,54 @@ static bool sound_feed_locked(void)
         return consumed;
     }
 
-    while (audio_backend_can_write() && audio_pcm_ring_pending_bytes() >= frame_bytes)
     {
-        uint32_t out_frames = 0;
-        uint32_t in_frames = 0;
-        uint64_t written;
-
-        while (out_frames < SND_OUT_FRAMES && audio_pcm_ring_pending_bytes() >= frame_bytes)
+        while (audio_backend_can_write())
         {
-            uint8_t raw[8];
-            int16_t cur[2];
-            uint32_t rd = _snd.pcm_ring_rd;
+            while (_rs_stage_len < GK_AUDIO_PERIOD_BYTES &&
+                   audio_pcm_ring_pending_bytes() >= frame_bytes)
+            {
+                uint32_t out_frames = 0;
+                uint32_t in_frames = 0;
 
-            for (uint32_t i = 0; i < frame_bytes; i++)
-                raw[i] = _snd.pcm_ring[(rd + i) % _snd.pcm_ring_bytes];
-            snd_decode_frame(raw, cur);
-            audio_pcm_ring_consume_bytes(frame_bytes);
-            in_frames++;
-            rs_push(cur, &out_frames);
-        }
-        if (out_frames == 0)
-        {
-            if (in_frames == 0)
+                while (out_frames < SND_OUT_FRAMES &&
+                       audio_pcm_ring_pending_bytes() >= frame_bytes)
+                {
+                    uint8_t raw[8];
+                    int16_t cur[2];
+                    uint32_t rd = _snd.pcm_ring_rd;
+
+                    for (uint32_t i = 0; i < frame_bytes; i++)
+                        raw[i] = _snd.pcm_ring[(rd + i) % _snd.pcm_ring_bytes];
+                    snd_decode_frame(raw, cur);
+                    audio_pcm_ring_consume_bytes(frame_bytes);
+                    in_frames++;
+                    rs_push(cur, &out_frames);
+                }
+                if (out_frames == 0)
+                {
+                    if (in_frames == 0)
+                        break;
+                    continue;
+                }
+                uint32_t bytes = out_frames * 4U;
+                memcpy(_rs_stage + _rs_stage_len, _rs_out, bytes);
+                _rs_stage_len += bytes;
+            }
+            if (_rs_stage_len < GK_AUDIO_PERIOD_BYTES)
                 break;
-            continue;
+            uint64_t written = audio_backend_write(_rs_stage, GK_AUDIO_PERIOD_BYTES);
+            if (written != GK_AUDIO_PERIOD_BYTES)
+                break;
+            consumed = true;
+            if (_rs_stage_len > GK_AUDIO_PERIOD_BYTES)
+            {
+                memmove(_rs_stage, _rs_stage + GK_AUDIO_PERIOD_BYTES,
+                        _rs_stage_len - GK_AUDIO_PERIOD_BYTES);
+                _rs_stage_len -= GK_AUDIO_PERIOD_BYTES;
+            }
+            else
+                _rs_stage_len = 0;
         }
-        written = audio_backend_write(_rs_out, (uint64_t)out_frames * 4U);
-        if (written == 0)
-            break;
-        consumed = true;
     }
     return consumed;
 }
@@ -745,7 +773,11 @@ static int snd_dcntl(vdevice_t *dev, int from_pid, int cmd, proto_t *in, proto_t
     UNUSED(p);
 
     pthread_mutex_lock(&_snd_lock);
-    if (_snd.occupied_pid != snd_owner_pid(from_pid))
+    /* Volume get/set are global mixer controls: callers such as keysd use
+     * dev_cntl() without opening the PCM device, so they are not subject to
+     * the single-client ownership check below. */
+    if (cmd != CTRL_SND_SET_VOLUME && cmd != CTRL_SND_GET_VOLUME &&
+        _snd.occupied_pid != snd_owner_pid(from_pid))
     {
         pthread_mutex_unlock(&_snd_lock);
         return -1;
