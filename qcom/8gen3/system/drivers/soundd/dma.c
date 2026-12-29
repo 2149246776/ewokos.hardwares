@@ -2,9 +2,11 @@
 /* apps-SMMU stage-one context for the ADSP audio stream, ported from
  * gaokun-snd/dma.c.  The reference leases the SMMU through its systemd host
  * and allocates pages with alloc_dma/get_shm; here the register window comes
- * from SYS_MEM_MAP and the four pages (3 page-table pages + the 64 KB PCM
- * buffer) come from dma_alloc, which is physically contiguous, page aligned
- * and non-cacheable - exactly what the SMMU walker and the DSP need. */
+ * from SYS_MEM_MAP and the five pages (3 page-table pages + the 64 KB
+ * playback PCM buffer + the 64 KB capture PCM buffer) come from dma_alloc,
+ * which is physically contiguous, page aligned and non-cacheable - exactly
+ * what the SMMU walker and the DSP need.  The capture buffer sits at the
+ * reference's second IOVA 0x10010000 (leaf index 16). */
 #include "dma.h"
 #include "gk_host.h"
 #include <ewoksys/dma.h>
@@ -36,7 +38,7 @@ static struct {
     unsigned attempted, mapped, ready, touched, published, bank_touched, pa_direct;
     uint32_t cb, smr, cb_base, gr1, bits, old_smr, old_s2cr;
     uint64_t iova;
-    struct { uint64_t pa, va; } pages[4];
+    struct { uint64_t pa, va; } pages[5];
     struct { uint32_t off, wide; uint64_t old; } saved[16];
     unsigned saved_count;
     gk_audio_checkpoint_fn checkpoint;
@@ -45,6 +47,14 @@ static struct {
 void *gaokun_audio_dma_buffer(void)
 {
     return audio_dma.ready ? (void *)(uintptr_t)audio_dma.pages[3].va : 0;
+}
+
+/* The capture DMA region (0x10010000, 64 KB).  PA-direct firmware mode has
+ * no IOVA window, so capture stays unavailable there. */
+void *gaokun_audio_dma_capture_buffer(void)
+{
+    return audio_dma.ready && !audio_dma.pa_direct ?
+           (void *)(uintptr_t)audio_dma.pages[4].va : 0;
 }
 
 /* Address the DSP is told to read: the SMMU IOVA normally, or the raw
@@ -159,7 +169,7 @@ int gaokun_audio_dma_release(void)
         if (audio_dma.published && dma_write(0xc00 + 4 * audio_dma.smr, audio_dma.old_s2cr)) goto retain;
         audio_dma.touched = audio_dma.published = audio_dma.bank_touched = 0;
     }
-    for (unsigned i = 0; i < 4; i++) {
+    for (unsigned i = 0; i < 5; i++) {
         if (audio_dma.pages[i].va) {
             (void)dma_record("free", i);
             dma_free((ewokos_addr_t)audio_dma.pages[i].va);
@@ -182,8 +192,12 @@ static int dma_verify(void)
     for (unsigned i = 0; i < 512; i++) {
         uint64_t r = i == (GK_AUDIO_DMA_IOVA >> 30) ? audio_dma.pages[1].pa | 3U : 0;
         uint64_t m = i == ((GK_AUDIO_DMA_IOVA >> 21) & 511U) ? audio_dma.pages[2].pa | 3U : 0;
-        uint64_t l = i < GK_AUDIO_DMA_BYTES / 4096 ?
-            (audio_dma.pages[3].pa + 4096U * i) | 0xe43ULL | (3ULL << 53) : 0;
+        uint64_t l = 0;
+        if (i < GK_AUDIO_DMA_BYTES / 4096U)
+            l = (audio_dma.pages[3].pa + 4096U * i) | 0xe43ULL | (3ULL << 53);
+        else if (i < (GK_AUDIO_DMA_BYTES + GK_AUDIO_CAPTURE_DMA_BYTES) / 4096U)
+            l = (audio_dma.pages[4].pa + 4096U * (i - GK_AUDIO_DMA_BYTES / 4096U)) |
+                0xe43ULL | (3ULL << 53);
         if (root[i] != r || middle[i] != m || leaf[i] != l) {
             slog("8gen3-snd: DMA table verification failed index=%u\n", i);
             return -1;
@@ -288,9 +302,10 @@ int gaokun_audio_dma_acquire(gk_audio_checkpoint_fn checkpoint)
     audio_dma.old_s2cr = dma_read(0xc00 + 4 * audio_dma.smr);
     slog("8gen3-snd: DMA selected CB=%u base=%x SMR=%u old=%x/%x\n",
          audio_dma.cb, audio_dma.cb_base, audio_dma.smr, audio_dma.old_smr, audio_dma.old_s2cr);
-    for (unsigned i = 0; i < 4; i++) {
+    for (unsigned i = 0; i < 5; i++) {
         if (dma_record("allocate", i)) goto fail;
-        unsigned size = i == 3 ? GK_AUDIO_DMA_BYTES : 4096;
+        unsigned size = i == 3 ? GK_AUDIO_DMA_BYTES :
+                        i == 4 ? GK_AUDIO_CAPTURE_DMA_BYTES : 4096;
         ewokos_addr_t va = dma_alloc(size);
         if (!va) goto fail;
         audio_dma.pages[i].va = va;
@@ -308,6 +323,9 @@ int gaokun_audio_dma_acquire(gk_audio_checkpoint_fn checkpoint)
     middle[(GK_AUDIO_DMA_IOVA >> 21) & 511U] = audio_dma.pages[2].pa | 3U;
     for (unsigned i = 0; i < GK_AUDIO_DMA_BYTES / 4096; i++)
         leaf[i] = (audio_dma.pages[3].pa + 4096U * i) | 0xe43ULL | (3ULL << 53);
+    for (unsigned i = 0; i < GK_AUDIO_CAPTURE_DMA_BYTES / 4096; i++)
+        leaf[GK_AUDIO_DMA_BYTES / 4096 + i] =
+            (audio_dma.pages[4].pa + 4096U * i) | 0xe43ULL | (3ULL << 53);
     dma_barrier();
     uint64_t ttbr = audio_dma.pages[0].pa | ((uint64_t)(audio_dma.cb + 1) << 48);
     uint32_t base = audio_dma.cb_base;
