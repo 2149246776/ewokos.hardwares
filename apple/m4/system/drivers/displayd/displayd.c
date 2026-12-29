@@ -833,9 +833,7 @@ static int displayd_flip_begin(void) {
        from swap_end before drawing into the old front buffer. */
     if (g_swap_pending) {
         uint64_t now = 0;
-        /* TEMP discriminator: wait 3 refresh periods (was 1) to test whether
-           the tear is the next copy racing a swap that has not latched yet. */
-        uint64_t wait = (uint64_t)g_flip_period_us * 3 + 1000ULL;
+        uint64_t wait = (uint64_t)g_flip_period_us + 1000ULL;
         if (g_swap_commit_us != 0 && kernel_tic(NULL, &now) == 0) {
             uint64_t due = g_swap_commit_us + wait;
             wait = now < due ? due - now : 0;
