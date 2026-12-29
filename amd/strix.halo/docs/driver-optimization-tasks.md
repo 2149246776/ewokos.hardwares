@@ -51,8 +51,16 @@
 - [x] P4-3 性能/延迟基线归档且无回归：15 项 host 回归通过（含新增 eth dispatch link_gen）、构建通过；真机存储/音频/网络/双网卡/显示/睡眠与 DMIC 验证记录及回退备份已归档到本清单。
 - [x] P4-4 高风险/网络操作均使用 TCO guard 并有 p2 备份；实测 guard lifetime 自动复位回 Linux（`aimax-tco-stop.service=active`、`watchdog_state=inactive`）；所有改动最终恢复无 guard 生产 init；物理断电重连未触发（通过 guard 复位与 p2 恢复路径验证恢复流程）。
 
+## P5：VCN4 硬件视频编解码
+
+- [x] P5-1 硬件解码通路：板级 BSP 内实现 H.264、HEVC Main/Main10、VP9（含 P010 10-bit profile 2）与 AV1（8-bit NV12、10-bit P010）解码，提供 packed 与 direct zero-copy 输出 API；全部改动隔离在 `system/libs/bsp/`，不新增公共层 codec 框架分支。
+- [x] P5-2 AV1 硬件编码（Main 8-bit / Main10 P010）：256x256、qindex=110 的 5 帧 key/P 码流在 Linux 端由 `ffmpeg` + `libdav1d` 全量解码无错误；8-bit 解码帧 Y PSNR 47.71–51.46 dB、U/V 色度无损，10-bit 解码帧 Y PSNR 53.60–54.35 dB、色度 54.18 dB/无损；输出 OBU、参考帧槽位、order hint、refresh flags 与 Mesa VAAPI 参考流对齐。
+- [x] P5-3 AV1 编码性能基线：256x256 合成 NV12/P010 输入，P 帧硬件耗时约 260–319 µs，5 帧平均约 281–293 µs（含同步提交/反馈读取）；首帧冷启动已从数十毫秒降至约 0.45 ms，关闭阶段稳定无挂板。
+- [~] P5-4 编码增强与集成：CBR/VBR 码率控制命令已在实验分支验证可改变码率/帧大小，但尚未完成全量解码与兼容性收敛，未纳入已提交基线；待办为通用分辨率 sequence header、B 帧/码率控制收敛、VideoPlayer/FFmpeg 硬件编码接入，以及大分辨率/批量流水化的理论极限压测。
+
 ## 当前进度
 
+- 2026-12-30：VCN4 硬件视频编解码补齐并真机验证：H.264/HEVC/VP9/AV1 解码、H.264/HEVC/AV1 编码（AV1 Main/Main10）落在板级 BSP；AV1 8-bit/10-bit 5 帧码流均通过 `libdav1d` 解码与 PSNR 校验，256x256 P 帧硬件耗时约 0.26–0.32 ms；公共层未新增 codec 逻辑。
 - 2026-12-26：P0 完成；上游已同步（主仓库 merge `a93dad587`，hardwares `733bfa65`，projects `497c88aa`）；amd64 容器基线 kernel+system 编译通过；P1-1 盘点完成，P1 审计发现见下。
 
 ## P1 审计发现与首批改动（2026-12-26）
