@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <ewoksys/klog.h>
 #include <ewoksys/ipc.h>
+#include <ewoksys/kernel_tic.h>
 #include <sysinfo.h>
 #include <apple_m4_platform.h>
 #include <displayd/displayd.h>
@@ -38,6 +39,23 @@ static u64 fb_fw_phys;
 static u64 fb_fw_size;
 static u64 fb_dma_size;
 static ewokos_addr_t fb_dma_va;
+
+/* second scan-out buffer for DCP atomic page-flip: the final push draws
+   into the off-screen back buffer, then swap_begin/set_layer/end flips it
+   in at vblank so the scan never sees a half-written frame. */
+static u64 fb2_size;
+static u64 fb2_phys;
+static u64 fb2_dma_size;
+static ewokos_addr_t fb2_dma_va;
+static u64 g_fb2_dva;
+static u64 g_fb2_map_pa;
+static u64 g_fb2_map_size;
+static int g_flip_enabled;
+static int g_flip_failed;      /* sticky: a swap RPC failed, stay single-buffer */
+static int g_front_idx;        /* buffer currently scanned (0/1) */
+static int g_swap_pending;     /* swap committed, latch not yet waited out */
+static u64 g_swap_commit_us;
+static u32 g_flip_period_us;
 
 static dcp_dev_t* g_dcp;
 static dcp_iboot_if_t* g_iboot;
@@ -282,6 +300,48 @@ static u64 displayd_prepare_fb(u32 w, u32 h) {
     return dva;
 }
 
+/* back buffer for page-flip: always a dynamic dma allocation (the firmware
+   GOP fb stays buffer 0), mapped through both DARTs exactly like the front.
+   0 on any failure - the caller then keeps the legacy single-buffer push. */
+static u64 displayd_prepare_fb2(u32 w, u32 h) {
+    u64 stride = ((u64)w * 4ULL + 63ULL) & ~63ULL;
+    u64 need = (stride * h + 0x3fffULL) & ~0x3fffULL;
+    if (need == 0)
+        return 0;
+    if (!(fb2_dma_va && fb2_dma_size >= need)) {
+        ewokos_addr_t va = dma_alloc((u32)need);
+        if (!va) {
+            printf("displayd: back fb dma_alloc(%llu) failed\n",
+                    (unsigned long long)need);
+            return 0;
+        }
+        ewokos_addr_t npa = dma_phy_addr(va);
+        if (!npa) {
+            dma_free(va);
+            printf("displayd: back fb dma_phy_addr failed\n");
+            return 0;
+        }
+        fb2_dma_va = va;
+        fb2_dma_size = need;
+        fb2_phys = npa;
+        fb2_size = need;
+        printf("displayd: back fb va=%llx pa=%llx size=%llu\n",
+                (unsigned long long)va, (unsigned long long)npa,
+                (unsigned long long)need);
+    }
+    if (g_fb2_dva && g_fb2_map_pa == fb2_phys && g_fb2_map_size >= need)
+        return g_fb2_dva;
+    u64 dva = map_framebuffer_iova(g_dcp, fb2_phys, need);
+    if (!dva) {
+        printf("displayd: back framebuffer DART mapping failed\n");
+        return 0;
+    }
+    g_fb2_dva = dva;
+    g_fb2_map_pa = fb2_phys;
+    g_fb2_map_size = need;
+    return dva;
+}
+
 static void displayd_fill_layer(dcp_layer_t* layer, u64 fb_dva,
         const dcp_timing_mode_t* t) {
     memset(layer, 0, sizeof(*layer));
@@ -411,19 +471,17 @@ static int displayd_program_mode(int timing_cnt, int color_cnt) {
     u32 fb_stride = (tbest.width * 4u + 63u) & ~63u;
     publish_fb_geometry(tbest.width, tbest.height, cbest.bpp,
             APPLE_M4_FB_FMT_BGRA);
-    {
-        /* timing fps is 16.16 fixed point: derive the final presentation
-           period from the negotiated mode instead of a fixed constant */
-        u64 period_us = ((1000000ULL << 16) + (u64)tbest.fps / 2ULL) /
-                (u64)tbest.fps;
-        if(period_us < 1000ULL)
-            period_us = 1000ULL;
-        if(period_us > 1000000ULL)
-            period_us = 1000000ULL;
-        fbdisplayd_set_frame_period_us((uint32_t)period_us);
-        printf("displayd: present cap %llu us\n",
-                (unsigned long long)period_us);
-    }
+    /* timing fps is 16.16 fixed point: derive the final presentation
+       period from the negotiated mode instead of a fixed constant */
+    u64 period_us = ((1000000ULL << 16) + (u64)tbest.fps / 2ULL) /
+            (u64)tbest.fps;
+    if(period_us < 1000ULL)
+        period_us = 1000ULL;
+    if(period_us > 1000000ULL)
+        period_us = 1000000ULL;
+    fbdisplayd_set_frame_period_us((uint32_t)period_us);
+    printf("displayd: present cap %llu us\n",
+            (unsigned long long)period_us);
     mdelay(150);
     if (g_dcp)
         (void)dcp_audio_probe(g_dcp);
@@ -447,6 +505,23 @@ static int displayd_program_mode(int timing_cnt, int color_cnt) {
     _fb_info.dma_id = -1;
     _fb_info.phy_base = fb_phys;
     _fb_info.bus_base = fb_phys;
+
+    /* arm atomic page-flip: the surface above scans buffer 0, so reset the
+       flip bookkeeping to front=0 (also on hotplug reprogram) and try to
+       map a back buffer. any failure keeps the legacy single-buffer push. */
+    g_flip_enabled = 0;
+    g_flip_failed = 0;
+    g_front_idx = 0;
+    g_swap_pending = 0;
+    g_flip_period_us = (u32)period_us;
+    if (displayd_prepare_fb2(tbest.width, tbest.height)) {
+        g_flip_enabled = 1;
+        printf("displayd: page-flip armed back dva=0x%llx period=%llu us\n",
+                (unsigned long long)g_fb2_dva, (unsigned long long)period_us);
+    }
+    else {
+        printf("displayd: page-flip unavailable, single-buffer push\n");
+    }
 
     printf("displayd: done\n");
     return 0;
@@ -561,6 +636,10 @@ static void displayd_cleanup_failed(void) {
     g_fb_dva = 0;
     g_fb_map_pa = 0;
     g_fb_map_size = 0;
+    g_fb2_dva = 0;
+    g_fb2_map_pa = 0;
+    g_fb2_map_size = 0;
+    g_flip_enabled = 0;
     if (g_iboot) {
         (void)dcp_ib_shutdown(g_iboot);
         g_iboot = NULL;
@@ -724,6 +803,97 @@ static uint32_t fb_flush(const disp_info_t* fbinfo, const graph_t* g) {
 
 static disp_info_t* fb_get_info(void) {
     return &_fb_info;
+}
+
+/* point the published fbinfo at buffer idx; everything but the base
+   addresses/size is shared geometry set at mode-program time */
+static void flip_fb_info(int idx) {
+    if (idx == 1 && fb2_dma_va) {
+        _fb_info.pointer = (ewokos_addr_t)(uintptr_t)fb2_dma_va;
+        _fb_info.phy_base = fb2_phys;
+        _fb_info.bus_base = fb2_phys;
+        _fb_info.size = (uint32_t)fb2_size;
+    }
+    else {
+        void* fb_cpu = fb_dma_va ? (void*)fb_dma_va :
+                m4_map_ram_nc(fb_phys, (u32)fb_size);
+        _fb_info.pointer = (ewokos_addr_t)(uintptr_t)fb_cpu;
+        _fb_info.phy_base = fb_phys;
+        _fb_info.bus_base = fb_phys;
+        _fb_info.size = (uint32_t)fb_size;
+    }
+}
+
+static int displayd_flip_begin(void) {
+    if (!g_flip_enabled || g_flip_failed || !g_iboot)
+        return -1;
+    /* DCP latches a committed swap at the next vblank. this transport has
+       no swap-completion callback wired (the iBoot endpoint runs without a
+       recv handler), so wait out one full refresh period plus a margin
+       from swap_end before drawing into the old front buffer. */
+    if (g_swap_pending) {
+        uint64_t now = 0;
+        /* TEMP discriminator: wait 3 refresh periods (was 1) to test whether
+           the tear is the next copy racing a swap that has not latched yet. */
+        uint64_t wait = (uint64_t)g_flip_period_us * 3 + 1000ULL;
+        if (g_swap_commit_us != 0 && kernel_tic(NULL, &now) == 0) {
+            uint64_t due = g_swap_commit_us + wait;
+            wait = now < due ? due - now : 0;
+        }
+        if (wait > 0)
+            usleep((useconds_t)wait);
+        g_swap_pending = 0;
+    }
+    flip_fb_info(g_front_idx ^ 1);
+    return 0;
+}
+
+static void displayd_flip_commit(void) {
+    int back = g_front_idx ^ 1;
+    u64 dva = back == 1 ? g_fb2_dva : g_fb_dva;
+    dcp_timing_mode_t t;
+    memset(&t, 0, sizeof(t));
+    t.width = g_cur_w;
+    t.height = g_cur_h;
+    dcp_layer_t layer;
+    displayd_fill_layer(&layer, dva, &t);
+    dcp_rect_t rect = { g_cur_w, g_cur_h, 0, 0 };
+
+    pthread_mutex_lock(&g_dcp_io_lock);
+    int swap_id = dcp_ib_swap_begin(g_iboot);
+    int ret = -1;
+    if (swap_id >= 0) {
+        ret = dcp_ib_swap_set_layer(g_iboot, 0, &layer, &rect, &rect);
+        /* close the transaction even when set_layer failed, so the
+           firmware is never left with an open swap */
+        int er = dcp_ib_swap_end(g_iboot);
+        if (ret >= 0)
+            ret = er;
+    }
+    pthread_mutex_unlock(&g_dcp_io_lock);
+
+    if (ret < 0) {
+        printf("displayd: swap failed begin=%d ret=%d, single-buffer fallback\n",
+                swap_id, ret);
+        g_flip_failed = 1;
+        /* keep this frame visible: copy the back buffer into the scanned
+           front (legacy tearing behaviour, but nothing is lost) */
+        void* front_cpu = fb_dma_va ? (void*)fb_dma_va :
+                m4_map_ram_nc(fb_phys, (u32)fb_size);
+        if (front_cpu && fb2_dma_va) {
+            u64 n = fb2_size < fb_size ? fb2_size : fb_size;
+            memcpy(front_cpu, (void*)fb2_dma_va, (size_t)n);
+            __asm__ volatile("dsb sy" ::: "memory");
+        }
+        flip_fb_info(g_front_idx);
+        return;
+    }
+    g_front_idx = back;
+    g_swap_pending = 1;
+    uint64_t now = 0;
+    if (kernel_tic(NULL, &now) != 0)
+        now = 0; /* begin falls back to a full-period sleep */
+    g_swap_commit_us = now;
 }
 
 static void displayd_ext_reconnect(void) {
@@ -1105,6 +1275,7 @@ int main(int argc, char** argv) {
     fbd.get_info = fb_get_info;
     fbd.splash = NULL;
     fbdisplayd_set_flush_rect(fb_flush_rect);
+    fbdisplayd_set_page_flip(displayd_flip_begin, displayd_flip_commit);
     fbdisplayd_set_dev_cntl(dp_audio_dev_cntl);
     int r = fbdisplayd_run(&fbd, "/dev/disp0", 1280, 720, "", 0);
     if (r < 0)

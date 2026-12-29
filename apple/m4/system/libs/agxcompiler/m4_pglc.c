@@ -88,8 +88,56 @@ const_buffer_index(nir_def *def, unsigned comp, uint32_t *out, unsigned depth)
    }
 }
 
+/* Linked-block sentinel for the default-block params load on the SSBO route.
+ * Real SSBO linked blocks are 0..nssbo-1, so 255 cannot collide; the binding
+ * remap below turns it into the AGX params binding 3. */
+#define M4_PARAMS_SSBO_BLOCK 255u
+
+/* Lower default-block load_uniform (BYTE base/offset) preserving the dense
+ * byte layout.  data points to a bool selecting the params route:
+ *  - false (kudacc/kllm): load_ubo(block 0), remapped to the params UBO at
+ *    binding 3.  Byte-identical to the historical lowering.
+ *  - true (Vulkan geom): load_ssbo(sentinel block), remapped to a params SSBO
+ *    at binding 3.  Apple9 indexes a UBO/constant-buffer argument in vec4
+ *    (16-byte) units but an SSBO argument in dword (4-byte) units (device-
+ *    verified: a params UBO scalar at byte B read from B*4, so uVertCount
+ *    landed past the page and read 0, blanking the draw).  The compiler emits
+ *    a dword index (byte/4) for both, so only the SSBO argument addresses the
+ *    dense params page correctly.  agx_dispatch_kllm binds b==3 to
+ *    AGX_PARAMS_VA + poff either way, so the launcher plumbing is unchanged.
+ * mesa's nir_lower_uniforms_to_ubo is deliberately NOT used: its dword/vec4
+ * multiplier would rescale the byte offsets and break the dense params page
+ * the reflection reports. */
+static bool
+lower_uniform_to_params(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   bool params_as_ssbo = *(const bool *)data;
+   if (intr->intrinsic != nir_intrinsic_load_uniform)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+
+   unsigned base = nir_intrinsic_base(intr);
+   nir_def *off = nir_iadd_imm(b, intr->src[0].ssa, base);
+   nir_def *ld;
+   if (params_as_ssbo) {
+      ld = nir_load_ssbo(b, intr->def.num_components, intr->def.bit_size,
+                         nir_imm_int(b, M4_PARAMS_SSBO_BLOCK), off,
+                         .align_mul = 4, .access = ACCESS_NON_WRITEABLE);
+   } else {
+      unsigned range = nir_intrinsic_range(intr);
+      ld = nir_load_ubo(b, intr->def.num_components, intr->def.bit_size,
+                        nir_imm_int(b, 0), off,
+                        .align_mul = 4, .align_offset = 0,
+                        .range_base = base, .range = range);
+   }
+   nir_def_replace(&intr->def, ld);
+   return true;
+}
+
 bool
 m4_pglc_compile_compute(const char *src, unsigned version, bool is_es,
+                        bool params_as_ssbo,
                         struct m4_pglc_shader *out, char *log, size_t logsz)
 {
    memset(out, 0, sizeof(*out));
@@ -104,9 +152,10 @@ m4_pglc_compile_compute(const char *src, unsigned version, bool is_es,
       return false;
    }
 
-   /* Uniform reflection must be snapshotted BEFORE uniforms-to-UBO lowering
-    * (the pass consumes the nir_var_uniform variables). The lowered UBO keeps
-    * the dense byte layout, so these dword offsets address the params page. */
+   /* Uniform reflection must be snapshotted BEFORE the load_uniform lowering
+    * below (it consumes the nir_var_uniform reads).  The lowering preserves
+    * the dense BYTE layout, so these dword offsets (byte / 4) address exactly
+    * the params page the launcher fills. */
    {
       struct pglc_stage st;
       memset(&st, 0, sizeof(st));
@@ -140,11 +189,15 @@ m4_pglc_compile_compute(const char *src, unsigned version, bool is_es,
    nir_lower_compute_system_values(nir, &csv_opts);
 
    /* kudacc codegen emits kernel params + grid shape as DEFAULT-BLOCK uniforms
-    * (load_uniform), which the Apple9 buffer subset does not accept. Lower them
-    * to a UBO (dword-packed). The AGX runtime ABI binds the params UBO at
-    * binding 3 (agx_dispatch_kllm: b==3 -> AGX_PARAMS_VA), so remap the lowered
-    * default UBO (binding 0) to 3 below. Only run when default uniforms exist:
-    * the pass also shifts explicit UBO bindings by +1 (kllm uses binding 3). */
+    * (load_uniform with BYTE base/offset), which the Apple9 buffer subset does
+    * not accept.  Lower them preserving the byte layout (lower_uniform_to_params
+    * above): the params_as_ssbo flag picks the SSBO dword route (Vulkan geom)
+    * or the historical UBO route (kudacc/kllm).  The AGX runtime ABI binds the
+    * params page at binding 3 (agx_dispatch_kllm: b==3 -> AGX_PARAMS_VA), so the
+    * remap below turns the lowered block into binding 3.  Only run when default
+    * uniforms exist.  mesa's nir_lower_uniforms_to_ubo is deliberately NOT used:
+    * its dword multiplier would rescale the byte offsets and break the dense
+    * params page the reflection reports. */
    {
       bool has_uniform = false;
       nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
@@ -158,7 +211,9 @@ m4_pglc_compile_compute(const char *src, unsigned version, bool is_es,
          if (has_uniform) break;
       }
       if (has_uniform)
-         nir_lower_uniforms_to_ubo(nir, true, false);
+         (void)nir_shader_intrinsics_pass(nir, lower_uniform_to_params,
+                                          nir_metadata_control_flow,
+                                          &params_as_ssbo);
    }
 
    /* FE emits ffma as an INTRINSIC (GA10B-local NIR extension); Apple9's
@@ -241,7 +296,10 @@ m4_pglc_compile_compute(const char *src, unsigned version, bool is_es,
                idx = intr->src[src_i].ssa;
                uint32_t bi;
                if (const_buffer_index(idx, 0, &bi, 0)) {
-                  binding = pglc_fe_ssbo_binding(sh, bi);
+                  if (bi == M4_PARAMS_SSBO_BLOCK)
+                     binding = 3;   /* default-block params -> AGX params page */
+                  else
+                     binding = pglc_fe_ssbo_binding(sh, bi);
                   remap = true;
                }
             }

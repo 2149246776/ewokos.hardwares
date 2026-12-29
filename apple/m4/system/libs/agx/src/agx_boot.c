@@ -19,6 +19,7 @@
 #define AGX_DYN_SHADER_MAX 64u
 static agx_shader_desc_t g_dyn_shaders[AGX_DYN_SHADER_MAX];
 static char g_dyn_names[AGX_DYN_SHADER_MAX][64];
+static uint64_t g_dyn_hashes[AGX_DYN_SHADER_MAX];
 static uint32_t g_dyn_count;
 
 static const agx_shader_desc_t *agx_shader_desc(uint32_t id)
@@ -1903,19 +1904,60 @@ static uint32_t agx_code_find(uint32_t lo, uint32_t hi, uint32_t n) {
     return UINT32_MAX;
 }
 
+/* Content hash for registration dedup: same FNV idiom as the bsp bench
+ * cache (bsp_m4_kllm.c). g2dd outlives its clients and has no unregister
+ * verb, so without dedup repeated test processes burn all 64 dyn slots
+ * (and code region bytes) on identical kernels. */
+static uint64_t agx_dyn_hash_bytes(uint64_t h, const uint8_t *p, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
+static uint64_t agx_dyn_hash(const struct agx_compute_shader *cs) {
+    const char *name = cs->name ? cs->name : "dyn";
+    uint64_t h = 0xcbf29ce484222325ULL;
+    h = agx_dyn_hash_bytes(h, (const uint8_t *)name, (uint32_t)strlen(name));
+    h = agx_dyn_hash_bytes(h, cs->main, cs->main_size);
+    h = agx_dyn_hash_bytes(h, cs->launch, cs->launch_size);
+    uint8_t abi[19];
+    memcpy(abi, &cs->code_entry, 4);
+    memcpy(abi + 4, cs->local, 6);
+    abi[10] = cs->resource_count;
+    memcpy(abi + 11, cs->resource_binding, 8);
+    h = agx_dyn_hash_bytes(h, abi, sizeof(abi));
+    return h ? h : 1;
+}
+
 int agx_shader_register(const struct agx_compute_shader *cs) {
-    if (!g_agx_ready || g_agx_wedged || !g_code_cpu || !cs ||
-            !cs->main || !cs->main_size || !cs->launch ||
+    const char *name = (cs && cs->name) ? cs->name : "?";
+    if (!g_agx_ready || g_agx_wedged || !g_code_cpu) {
+        slog("agx: shader register %s: driver not ready (ready=%d wedged=%d)\n",
+                name, g_agx_ready, g_agx_wedged);
+        return AGX_ERR_FAILED;
+    }
+    if (!cs || !cs->main || !cs->main_size || !cs->launch ||
             cs->launch_size == 0 ||
             cs->launch_size > AGX_KLLM_DYN_LAUNCH_STRIDE ||
-            cs->resource_count > 7u || g_dyn_count >= AGX_DYN_SHADER_MAX)
+            cs->resource_count > 7u) {
+        slog("agx: shader register %s: bad blob (launch=%u rc=%u)\n",
+                name, cs ? cs->launch_size : 0, cs ? cs->resource_count : 0);
         return AGX_ERR_FAILED;
+    }
     uint32_t lx = cs->local[0], ly = cs->local[1], lz = cs->local[2];
-    if (!lx || !ly || !lz || lx * ly * lz > 1024u)
+    if (!lx || !ly || !lz || lx * ly * lz > 1024u) {
+        slog("agx: shader register %s: bad local %ux%ux%u\n",
+                name, lx, ly, lz);
         return AGX_ERR_FAILED;
+    }
     for (unsigned i = 0; i < cs->resource_count; i++)
-        if (cs->resource_binding[i] > 7u)
+        if (cs->resource_binding[i] > 7u) {
+            slog("agx: shader register %s: bad binding %u at %u\n",
+                    name, cs->resource_binding[i], i);
             return AGX_ERR_FAILED;
+        }
     /* the launch must be the m4_blob branch form: the entry word sits at
      * body+8 (body = end of the (4+2N)*8 literal region), zero placeholder,
      * and the blob ends in a 10B relative branch (0f 00 54 + 48-bit disp)
@@ -1925,11 +1967,31 @@ int agx_shader_register(const struct agx_compute_shader *cs) {
     if (body + 28u + (2u * cs->resource_count + 2u) * 4u + 14u !=
             cs->launch_size ||
             cs->launch[body + 8u] != 0x77u || cs->launch[body + 9u] != 0x01u ||
-            cs->launch[body + 15u] != 0x02u)
+            cs->launch[body + 15u] != 0x02u) {
+        slog("agx: shader register %s: bad launch form (size=%u body=%u)\n",
+                name, cs->launch_size, body);
         return AGX_ERR_FAILED;
+    }
     const uint8_t* cbr = cs->launch + cs->launch_size - 14u;
-    if (cbr[0] != 0x0fu || cbr[2] != 0x54u)
+    if (cbr[0] != 0x0fu || cbr[2] != 0x54u) {
+        slog("agx: shader register %s: launch missing trailing branch\n", name);
         return AGX_ERR_FAILED;
+    }
+
+    /* dedup after validation so a malformed blob can never hit the cache */
+    uint64_t hash = agx_dyn_hash(cs);
+    for (uint32_t i = 0; i < g_dyn_count; i++) {
+        if (g_dyn_hashes[i] == hash) {
+            slog("agx: shader %s dedup id=%u\n",
+                    name, (unsigned)(AGX_SHADER_TOTAL + i));
+            return (int)(AGX_SHADER_TOTAL + i);
+        }
+    }
+    if (g_dyn_count >= AGX_DYN_SHADER_MAX) {
+        slog("agx: shader register %s: dyn table full (%u)\n",
+                name, g_dyn_count);
+        return AGX_ERR_FAILED;
+    }
 
     agx_code_occ_build();
     /* entry block: 0xc0 bytes, the branch point (entry = blk+0x80) must fit
@@ -1998,13 +2060,14 @@ int agx_shader_register(const struct agx_compute_shader *cs) {
     memcpy(sd->resource_binding, cs->resource_binding,
             cs->resource_count);
     int id = (int)(AGX_SHADER_TOTAL + g_dyn_count);
+    g_dyn_hashes[g_dyn_count] = hash;
     g_dyn_count++;
-    klog("agx: shader %s registered id=%d entry=0x%x main=0x%x launch=0x%x\n",
+    slog("agx: shader %s registered id=%d entry=0x%x main=0x%x launch=0x%x\n",
             sd->name, id, entry, main_off, launch_off);
     return id;
 full:
-    klog("agx: shader register %s: code region full\n",
-            cs->name ? cs->name : "?");
+    slog("agx: shader register %s: code region full (dyn=%u)\n",
+            cs->name ? cs->name : "?", g_dyn_count);
     return AGX_ERR_FAILED;
 }
 

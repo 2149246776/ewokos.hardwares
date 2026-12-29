@@ -46,6 +46,7 @@ LIB_BSP_OBJS = $(ARCH)/src/bsp_init.o \
 	$(ARCH)/src/rtkit.o \
 	$(ARCH)/src/bsp_g2d.o \
 	$(ARCH)/src/bsp_g3d.o \
+	$(ARCH)/src/bsp_m4_kllm.o \
 	$(ARCH)/src/bsp_ane.o \
 	$(ARCH)/src/bsp_cl.o \
 	$(ARCH)/src/bsp_i2c.o \

@@ -1097,8 +1097,11 @@ static int perf_q4k_gemv(CUmodule mod)
 		float *x = malloc((size_t)k * sizeof(*x));
 		float *ref = malloc((size_t)n * sizeof(*ref));
 		float *tols = malloc((size_t)n * sizeof(*tols));
-		if (!w || !x || !ref || !tols)
+		if (!w || !x || !ref || !tols) {
+			klog("perf q4k_gemv N=%d K=%d: host alloc failed (wn=%zu)\n",
+			     n, k, wn);
 			return 1;
+		}
 		for (size_t i = 0; i < wn; i++)
 			w[i] = (uint8_t)(i * 37u + 11u);
 		for (size_t i = 0; i < wn; i += 144) {

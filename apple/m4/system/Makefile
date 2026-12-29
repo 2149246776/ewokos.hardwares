@@ -110,8 +110,13 @@ desktop_sys: basic_sys
 	@cp -Rp etc/xwin/. ${TARGET_DIR}/etc/
 
 3d_apps:
+	$(MAKE) -C $(EWOKOS_ROOT_DIR)/projects HW=$(HW) ARCH=$(ARCH) opengl vulkan imgui
 	$(MAKE) -C $(EWOKOS_ROOT_DIR)/projects/3dapps/opengl/ocean HW=$(HW) ARCH=$(ARCH)
 	$(MAKE) -C $(EWOKOS_ROOT_DIR)/projects/3dapps/opengl/teapot HW=$(HW) ARCH=$(ARCH)
+	$(MAKE) -C $(EWOKOS_ROOT_DIR)/projects/3dapps/vulkan/vktuner HW=$(HW) ARCH=$(ARCH)
+	$(MAKE) -C $(EWOKOS_ROOT_DIR)/projects/3dapps/vulkan/vkteapot HW=$(HW) ARCH=$(ARCH)
+	$(MAKE) -C $(EWOKOS_ROOT_DIR)/projects/3dapps/vulkan/vkmatrix HW=$(HW) ARCH=$(ARCH)
+	$(MAKE) -C $(EWOKOS_ROOT_DIR)/projects/vulkan/bin HW=$(HW) ARCH=$(ARCH)
 
 # CPython 3.12 + torch/vllm/sglang subsets.  _torch binds the staged
 # libkudabsp.a via the capability probe in projects/Python/3.12/Makefile

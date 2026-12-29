@@ -8,23 +8,44 @@ PGLC_FE_DIR ?= $(ewokos)/projects/opengl/libs/gles/pglcompiler
 LIB ?= $(TARGET_DIR)/lib/.gles_priv/libpglcompiler_be.a
 OBJDIR = $(ARCH)/m4pglc
 
+# Real-compile engine (FE glue + vendored Apple9 codegen + launch synthesis).
+# The backend archive is self-contained: m4_pglc.o plus every agxcompiler
+# object, so libGLESv2/libvulkan only need the shared FE archive alongside.
+AGXC_DIR = ../agxcompiler
+AGXC_LIB = $(TARGET_DIR)/lib/libagxcompiler.a
+
 CFLAGS += -I$(PGLC_FE_DIR)/include -I../../../include \
+	-I$(AGXC_DIR) -I$(AGXC_DIR)/src/asahi/compiler \
 	-I$(TARGET_DIR)/include -std=gnu11 -O2
 
-OBJS = $(OBJDIR)/m4_pglc.o
+# Named *_be.o so the merged archive never carries two members called
+# m4_pglc.o (libagxcompiler.a has its own FE-glue m4_pglc.o).
+OBJS = $(OBJDIR)/m4_pglc_be.o
 
-.PHONY: all clean
+.PHONY: all clean agxc
 
 all: $(LIB)
 
-$(OBJDIR)/m4_pglc.o: m4_pglc.c m4_fs_kernels_gen.h ../../../include/m4_pgl.h $(PGLC_FE_DIR)/include/pglcompiler.h $(PGLC_FE_DIR)/include/geom_raster_cs.h
+$(OBJDIR)/m4_pglc_be.o: m4_pglc.c m4_fs_kernels_gen.h ../../../include/m4_pgl.h $(PGLC_FE_DIR)/include/pglcompiler.h $(PGLC_FE_DIR)/include/geom_raster_cs.h $(AGXC_DIR)/m4_pglc.h $(AGXC_DIR)/m4_blob.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(LIB): $(OBJS)
+$(AGXC_LIB): agxc
+agxc:
+	$(MAKE) -C $(AGXC_DIR) LIB=$(AGXC_LIB)
+
+$(LIB): $(OBJS) $(AGXC_LIB)
 	@mkdir -p $(dir $(LIB))
-	$(AR) rcs $(LIB) $(OBJS)
+	@rm -f $(LIB) m4pglc_merge.mri
+	@{ echo "CREATE $(LIB)"; \
+	   echo "ADDMOD $(OBJS)"; \
+	   echo "ADDLIB $(AGXC_LIB)"; \
+	   echo "SAVE"; echo "END"; } > m4pglc_merge.mri
+	$(AR) -M < m4pglc_merge.mri
+	$(AR) s $(LIB)
+	@rm -f m4pglc_merge.mri
 
 clean:
 	rm -rf $(OBJDIR)
-	rm -f $(LIB)
+	rm -f $(LIB) m4pglc_merge.mri
+	-$(MAKE) -C $(AGXC_DIR) clean

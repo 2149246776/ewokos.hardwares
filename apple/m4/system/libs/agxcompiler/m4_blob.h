@@ -69,10 +69,15 @@ bool m4_blob_patch_entry(uint8_t *launch, unsigned resource_count,
  * the preamble phase and never retires (device-verified timeout). This is
  * the minimal kllm_silu_mul preamble, byte-exact from the reference corpus:
  * a 16-byte prologue shared by every reference compute preamble (byte 6 =
- * resource_count-1, verified across rc=2/3/4) plus the shared 4-byte
- * epilogue and STOP. The Apple9 tiny subset (elementwise / grid-stride, no
- * shared memory / barriers / shuffle) needs no kernel-specific uniforms and
- * its mains consume no preamble registers, so this minimal form suffices.
+ * resource_count-1, verified across rc=2/3/4) plus a 4-byte epilogue that
+ * publishes r0 (the params pointer) at argument-window dword
+ * align4(2*resource_count+2) — the first slot past the launch argument
+ * window, rounded to a 4-dword boundary (rc=2/3 -> 8, rc=4 -> 12, verified
+ * across the reference corpus; a fixed dst=8 clobbers resource 3's VA for
+ * rc=4, device-verified) — and STOP. The Apple9 tiny subset (elementwise /
+ * grid-stride, no shared memory / barriers / shuffle) needs no
+ * kernel-specific uniforms and its mains consume no preamble registers, so
+ * this minimal form suffices.
  * resource_count <= 8. Returns a malloc-backed blob (caller frees) or NULL. */
 uint8_t *m4_blob_preamble(unsigned resource_count, size_t *out_size);
 

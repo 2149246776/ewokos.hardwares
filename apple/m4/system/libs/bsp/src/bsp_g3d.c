@@ -20,8 +20,10 @@
 #include <ewoksys/syscall.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include "bsp_m4_gpu.h"
+#include "bsp_m4_kllm.h"
 
 #define M4_G3D_MAX_PROGS 32
 #define M4_G3D_VOUT_BYTES (8u * 1024u * 1024u)
@@ -43,10 +45,14 @@
 
 typedef struct {
 	int used;
+	int v2;              /* VERSION 2: real compiled kind-5 pair (Vulkan) */
 	m4_pgl_blob_t b;
+	m4_pgl_blob2_t b2;   /* v2 header (payloads live in the agx code slots) */
+	int sid[2];          /* v2 registered shader ids: xform, raster */
 } g3d_prog_t;
 
 static g3d_prog_t g_progs[M4_G3D_MAX_PROGS];
+static int g_dbg_left;   /* TEMP-DIAG */
 static uint8_t *g_vout_cpu;
 static ewokos_addr_t g_vout_phy;
 static uint8_t *g_xunif_cpu;
@@ -152,6 +158,8 @@ static int32_t g3d_result(int rc)
 		return G2D_OK;
 	if(rc == AGX_ERR_UNSUPPORTED)
 		return G2D_ERR_NOT_SUPPORTED;
+	if(rc == AGX_ERR_TIMEOUT)
+		return G2D_ERR_TIMEOUT;
 	return G2D_ERR_FAILED;
 }
 
@@ -200,13 +208,92 @@ int32_t bsp_g3d_clear(uint32_t *fb, ewokos_addr_t fb_phy, int32_t w,
 	return g3d_result(rc);
 }
 
+/* ---- VERSION 2: real compiled kind-5 pair (Vulkan GPU route) -------------
+ * Both kernels are registered through the shared kllm cache; the draw path
+ * dispatches them with agx_dispatch_kllm over the fixed-role VA bindings.
+ * The SSBO contract mirrors the generated kernels: xform 0=vout 1=attr,
+ * raster 0=fb 1=vout 2=depth, params SSBO at binding 3 (dword params route). */
+
+static int g3d_v2_ssbo_set(const m4_pgl_kernel2_t *k, uint32_t nssbo)
+{
+	uint32_t seen = 0;
+	for(uint32_t i = 0; i < k->resource_count; i++) {
+		uint32_t b = k->resource_binding[i];
+		if(b == 3u || k->resource_kind[i] == 1u)
+			continue;   /* params page at binding 3, not a buffer SSBO */
+		if(b >= nssbo || (seen & (1u << b)))
+			return 0;
+		seen |= 1u << b;
+	}
+	return seen == (1u << nssbo) - 1u;
+}
+
+static int32_t g3d_program_v2(const void *blob, uint32_t size)
+{
+	if(size < sizeof(m4_pgl_blob2_t))
+		return G2D_ERR_NOT_SUPPORTED;
+	m4_pgl_blob2_t b;
+	memcpy(&b, blob, sizeof(b));
+	if(b.hdr.geom_kind != 5 || b.nkernels != 2 ||
+			b.vout_stride < 8u || b.vout_stride > 32u ||
+			b.attr_stride == 0 || b.attr_stride > 64u ||
+			b.hdr.xform_unif_dwords != b.kern[0].unif_dwords ||
+			b.hdr.raster_unif_dwords != b.kern[1].unif_dwords)
+		return G2D_ERR_NOT_SUPPORTED;
+	/* xform is 8x8x1 in both raster shapes; raster is lane-per-triangle
+	   16x16 (tpw 256) or cooperative one-workgroup-per-triangle 8x8 (tpw 0). */
+	const m4_pgl_kernel2_t *x = &b.kern[0];
+	const m4_pgl_kernel2_t *r = &b.kern[1];
+	if(x->local[0] != 8u || x->local[1] != 8u || x->local[2] != 1u)
+		return G2D_ERR_NOT_SUPPORTED;
+	if(!((b.hdr.geom_tpw == 256u && r->local[0] == 16u &&
+	      r->local[1] == 16u && r->local[2] == 1u) ||
+	     (b.hdr.geom_tpw == 0u && r->local[0] == 8u &&
+	      r->local[1] == 8u && r->local[2] == 1u)))
+		return G2D_ERR_NOT_SUPPORTED;
+	if(!g3d_v2_ssbo_set(x, 2u) || !g3d_v2_ssbo_set(r, 3u))
+		return G2D_ERR_NOT_SUPPORTED;
+	if(!bsp_m4_gpu_lock())
+		return G2D_ERR_NOT_SUPPORTED;
+	int sx = m4_kllm_register(x, (const uint8_t *)blob, size, "vk_g3d_x");
+	int sr = sx >= 0 ?
+			m4_kllm_register(r, (const uint8_t *)blob, size, "vk_g3d_r") : -1;
+	int slot = -1;
+	if(sx >= 0 && sr >= 0) {
+		for(int i = 0; i < M4_G3D_MAX_PROGS; i++) {
+			if(!g_progs[i].used) {
+				slot = i;
+				break;
+			}
+		}
+		if(slot >= 0) {
+			g_progs[slot].used = 1;
+			g_progs[slot].v2 = 1;
+			g_progs[slot].b2 = b;
+			g_progs[slot].sid[0] = sx;
+			g_progs[slot].sid[1] = sr;
+			g_dbg_left = 4;   /* TEMP-DIAG: re-arm the draw dump per program */
+		}
+	}
+	bsp_m4_gpu_unlock();
+	if(sx < 0 || sr < 0) {
+		klog("m4 g3d: v2 register failed x=%d r=%d\n", sx, sr);
+		return G2D_ERR_NOT_SUPPORTED;
+	}
+	return slot >= 0 ? slot : G2D_ERR_FAILED;
+}
+
 int32_t bsp_g3d_program(const void *blob, uint32_t size)
 {
 	if(!blob || size < sizeof(m4_pgl_blob_t))
 		return G2D_ERR_NOT_SUPPORTED;
 	m4_pgl_blob_t b;
 	memcpy(&b, blob, sizeof(b));
-	if(b.magic != M4_PROG_MAGIC || b.version != M4_PROG_VERSION)
+	if(b.magic != M4_PROG_MAGIC)
+		return G2D_ERR_NOT_SUPPORTED;
+	if(b.version == M4_PROG_VERSION2)
+		return g3d_program_v2(blob, size);
+	if(b.version != M4_PROG_VERSION)
 		return G2D_ERR_NOT_SUPPORTED;
 	if(b.geom_kind == 0) {
 		if(b.xform_shader < M4_PGL_SHADER_FS_BASE ||
@@ -252,6 +339,9 @@ int32_t bsp_g3d_program_free(int32_t handle)
 			!g_progs[handle].used)
 		return G2D_ERR_NOT_SUPPORTED;
 	g_progs[handle].used = 0;
+	g_progs[handle].v2 = 0;
+	/* v2 shader ids stay in the shared registration cache: agx has no
+	   unregister, and a re-upload of the same source reuses the id. */
 	return G2D_OK;
 }
 
@@ -435,6 +525,158 @@ static int32_t bsp_g3d_draw_fs(const m4_pgl_blob_t *bp,
 	return G2D_OK;
 }
 
+/* Kind-5 draw: the Vulkan backend's generated xform/raster pair.  Mirrors
+   the raspi5 v3d contract: xform grid = ceil(nverts / lanes), one invocation
+   per vertex; raster grid = ceil(ntris / tpw) (tpw 0 -> one workgroup per
+   triangle); the uniform blob splits at xform_unif_dwords.  first_frame
+   clears fb + depth through the fixed-slot CLEAR2 kernel, then both passes
+   ride one kllm batch over the fixed-role VA bindings. */
+static int32_t bsp_g3d_draw_v2(int32_t prog_handle, ewokos_addr_t fb_phy,
+		int32_t w, int32_t h, uint32_t stride, uint32_t fmt, uint32_t mode,
+		uint32_t nverts, ewokos_addr_t pos_phy, ewokos_addr_t z_phy,
+		uint32_t z_stride, uint8_t first_frame, uint32_t clear_rgba,
+		const void *unif, uint32_t num_uniforms)
+{
+	const g3d_prog_t *p = &g_progs[prog_handle];
+	const m4_pgl_blob2_t *b = &p->b2;
+	if(fmt != G2D_PGL_FMT_RGBA8 || mode != G2D_PGL_MODE_TRIANGLES)
+		return G2D_ERR_NOT_SUPPORTED;
+	if(nverts == 0 || (nverts % 3u) != 0 || nverts > M4_PGL_MAX_VERTS)
+		return G2D_ERR_NOT_SUPPORTED;
+	if(fb_phy == 0 || pos_phy == 0 || z_phy == 0 || w <= 0 || h <= 0 ||
+			stride < (uint32_t)w * 4u || (stride & 3u) != 0 ||
+			z_stride < (uint32_t)w * 4u || (z_stride & 3u) != 0)
+		return G2D_ERR_FAILED;
+	uint32_t split = b->hdr.xform_unif_dwords;
+	uint32_t runif = b->hdr.raster_unif_dwords;
+	if(!unif || num_uniforms < split + runif)
+		return G2D_ERR_NOT_SUPPORTED;
+	uint64_t vout_bytes = (uint64_t)nverts * b->vout_stride * 4u;
+	uint64_t attr_bytes = (uint64_t)nverts * b->attr_stride * 4u;
+	uint64_t fb_bytes = (uint64_t)(h - 1) * stride + (uint64_t)w * 4u;
+	uint64_t z_bytes = (uint64_t)(h - 1) * z_stride + (uint64_t)w * 4u;
+	if(vout_bytes > M4_G3D_VOUT_BYTES || attr_bytes > 0xffffffffULL ||
+			fb_bytes > 0xffffffffULL || z_bytes > 0xffffffffULL)
+		return G2D_ERR_NOT_SUPPORTED;
+
+	if(!bsp_m4_gpu_lock())
+		return G2D_ERR_NOT_SUPPORTED;
+	if(!g3d_ensure_buffers()) {
+		bsp_m4_gpu_unlock();
+		return G2D_ERR_NOT_SUPPORTED;
+	}
+	int32_t result = G2D_ERR_NOT_SUPPORTED;
+	uint64_t vout_va = m4_kllm_bind(M4_KLLM_VA_VOUT,
+			(uint64_t)g_vout_phy, (uint32_t)vout_bytes);
+	uint64_t attr_va = m4_kllm_bind(M4_KLLM_VA_ATTR,
+			(uint64_t)pos_phy, (uint32_t)attr_bytes);
+	uint64_t fb_va = m4_kllm_bind(M4_KLLM_VA_FB,
+			(uint64_t)fb_phy, (uint32_t)fb_bytes);
+	uint64_t z_va = m4_kllm_bind(M4_KLLM_VA_DEPTH,
+			(uint64_t)z_phy, (uint32_t)z_bytes);
+	if(!vout_va || !attr_va || !fb_va || !z_va)
+		goto done;
+
+	if(first_frame) {
+		uint32_t c = clear_rgba;
+		uint32_t px = (c & 0xff000000u) | ((c & 0x000000ffu) << 16) |
+				(c & 0x0000ff00u) | ((c & 0x00ff0000u) >> 16);
+		struct agx_clear2_params cp = {
+			.w = (uint32_t)w, .h = (uint32_t)h,
+			.fb_stride = stride / 4u,
+			.z_stride = z_stride / 4u,
+			.fb_color = px, .z_color = 0xffffffffu,
+			.flags = 3u
+		};
+		memset(g_cunif_cpu, 0, M4_G3D_UNIF_BYTES);
+		memcpy(g_cunif_cpu, &cp, sizeof(cp));
+		if(!bind_buf(AGX_BUF_FB, (uint64_t)fb_phy, (uint32_t)fb_bytes) ||
+				!bind_buf(AGX_BUF_DEPTH, (uint64_t)z_phy,
+					(uint32_t)z_bytes) ||
+				!bind_buf(AGX_BUF_UNIFORM_C, (uint64_t)g_cunif_phy,
+					M4_G3D_UNIF_BYTES))
+			goto done;
+		g3d_unif_publish(g_cunif_cpu);
+		struct agx_job cj;
+		memset(&cj, 0, sizeof(cj));
+		cj.shader_id = AGX_SHADER_CLEAR2;
+		cj.gx = (uint32_t)w;
+		cj.gy = (uint32_t)h;
+		cj.gz = 1;
+		int rc = agx_dispatch_batch(&cj, 1);
+		if(rc != AGX_OK) {
+			klog("m4 g3d: v2 clear fail rc=%d\n", rc);
+			result = g3d_result(rc);
+			goto done;
+		}
+	}
+
+	struct agx_kjob jobs[2];
+	memset(jobs, 0, sizeof(jobs));
+	uint32_t lanes = b->kern[0].local[0] * b->kern[0].local[1] *
+			b->kern[0].local[2];
+	jobs[0].shader_id = p->sid[0];
+	jobs[0].gx = (nverts + lanes - 1u) / lanes;
+	jobs[0].gy = 1;
+	jobs[0].gz = 1;
+	jobs[0].params = unif;
+	jobs[0].params_size = split * 4u;
+	jobs[0].res_va[0] = vout_va;
+	jobs[0].res_va[1] = attr_va;
+	uint32_t ntris = nverts / 3u;
+	uint32_t tpw = b->hdr.geom_tpw ? b->hdr.geom_tpw : 1u;
+	jobs[1].shader_id = p->sid[1];
+	jobs[1].gx = (ntris + tpw - 1u) / tpw;
+	jobs[1].gy = 1;
+	jobs[1].gz = 1;
+	jobs[1].params = (const uint32_t *)unif + split;
+	jobs[1].params_size = runif * 4u;
+	jobs[1].res_va[0] = fb_va;
+	jobs[1].res_va[1] = vout_va;
+	jobs[1].res_va[2] = z_va;
+	int rc = agx_dispatch_kllm(jobs, 2);
+	if(rc != AGX_OK) {
+		klog("m4 g3d: v2 batch fail n=%u rc=%d\n", nverts, rc);
+		result = g3d_result(rc);
+		goto done;
+	}
+	{
+		if(g_dbg_left > 0) {
+			g_dbg_left--;
+			const float *vo = (const float *)g_vout_cpu;
+			const uint32_t *u = (const uint32_t *)unif;
+			FILE *df = fopen("/tmp/g3d.dbg", "a");
+			if(df) {
+				fprintf(df, "n=%u split=%u runif=%u astr=%u vstr=%u tpw=%u gx0=%u gx1=%u fbphy=%llx posphy=%llx\n",
+						nverts, split, runif, b->attr_stride, b->vout_stride,
+						tpw, jobs[0].gx, jobs[1].gx,
+						(unsigned long long)fb_phy, (unsigned long long)pos_phy);
+				fprintf(df, "unif0..7=%08x %08x %08x %08x %08x %08x %08x %08x\n",
+						u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7]);
+				fprintf(df, "vout0=%.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f\n",
+						vo[0], vo[1], vo[2], vo[3], vo[4], vo[5],
+						vo[6], vo[7], vo[8], vo[9], vo[10], vo[11]);
+				fprintf(df, "vout100=%.3f %.3f %.3f %.3f\n",
+						vo[100*12], vo[100*12+1], vo[100*12+2], vo[100*12+3]);
+				uint32_t amsz = 0;
+				const float *ap = (const float *)m4_g3d_map_phy_cached(
+						&g_sub_map_pos, M4_G3D_SUB_POS_VA, pos_phy,
+						nverts * b->attr_stride * 4u, &amsz);
+				if(ap)
+					fprintf(df, "attr0=%.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f\n",
+							ap[0], ap[1], ap[2], ap[3], ap[4], ap[5], ap[6], ap[7]);
+				else
+					fprintf(df, "attr0=MAP_FAIL\n");
+				fclose(df);
+			}
+		}
+	}
+	result = G2D_OK;
+done:
+	bsp_m4_gpu_unlock();
+	return result;
+}
+
 int32_t bsp_g3d_draw(ewokos_addr_t fb_phy, int32_t w, int32_t h,
 		uint32_t stride, uint32_t fmt, uint32_t mode, uint32_t nverts,
 		ewokos_addr_t pos_phy, ewokos_addr_t col_phy, uint32_t fs_id,
@@ -453,6 +695,10 @@ int32_t bsp_g3d_draw(ewokos_addr_t fb_phy, int32_t w, int32_t h,
 			prog_handle < 0 || prog_handle >= M4_G3D_MAX_PROGS ||
 			!g_progs[prog_handle].used)
 		return G2D_ERR_NOT_SUPPORTED;
+	if(g_progs[prog_handle].v2)
+		return bsp_g3d_draw_v2(prog_handle, fb_phy, w, h, stride, fmt,
+				mode, nverts, pos_phy, z_phy, z_stride, first_frame,
+				clear_rgba, unif, num_uniforms);
 	const m4_pgl_blob_t b = g_progs[prog_handle].b;
 	if(b.geom_kind == 0)
 		return bsp_g3d_draw_fs(&b, fb_phy, w, h, stride, fmt, mode,

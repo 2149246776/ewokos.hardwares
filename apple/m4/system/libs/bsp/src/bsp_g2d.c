@@ -22,6 +22,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+/* the kllm reference benches compute their own expected values with
+   exp/sqrt/fabsf; without this they are implicitly declared int-returning
+   and the reported error is meaningless. */
+#include <math.h>
 #include "bsp_m4_gpu.h"
 
 static int32_t g2d_sin_fp(int32_t degree);
@@ -1229,12 +1233,19 @@ static int32_t m4_bench_kllm_dyn(int argc, char** argv, char* buf, uint32_t len)
 	float serr = 0.0f, derr = 0.0f;
 	int src = AGX_OK, drc = AGX_OK;
 	int dyn_id = agx_shader_register_reference(AGX_SHADER_KLLM_SILU_MUL);
+	/* Mirror every step into /dev/log. A kllm dispatch that times out spins
+	   in agx_dispatch_kllm's 60000-iteration wait (~60s), far past the 8s
+	   DEV_CMD_BUDGET_US the devcmd client waits, so the reply string below
+	   is dropped by the client and the isolation result would be lost
+	   exactly in the failing case it exists to diagnose. */
+	slog("kllm dyn: registered id=%d\n", dyn_id);
 	/* static control */
 	for(int i=0;i<64;i++){ mem[i]=0.1f*(i-32); mem[64+i]=0.5f+0.01f*i; mem[128+i]=0.0f; }
 	memset(&job,0,sizeof(job));
 	job.shader_id=AGX_SHADER_KLLM_SILU_MUL; job.gx=1;job.gy=1;job.gz=1;
 	job.params=&sp; job.params_size=sizeof(sp); job.res_va[0]=base_va;
 	src=agx_dispatch_kllm(&job,1);
+	slog("kllm dyn: static rc=%d\n", src);
 	if(src==AGX_OK)
 		for(int i=0;i<64;i++){ double gx=0.1*(i-32),u=0.5+0.01*i; double ref=gx/(1.0+exp(-gx))*u; float e=fabsf(mem[128+i]-(float)ref); if(e>serr)serr=e; }
 	/* dynamic: same proven bytes, registered through agx_shader_register */
@@ -1244,6 +1255,7 @@ static int32_t m4_bench_kllm_dyn(int argc, char** argv, char* buf, uint32_t len)
 		job.shader_id=dyn_id; job.gx=1;job.gy=1;job.gz=1;
 		job.params=&sp; job.params_size=sizeof(sp); job.res_va[0]=base_va;
 		drc=agx_dispatch_kllm(&job,1);
+		slog("kllm dyn: dynamic rc=%d\n", drc);
 		if(drc==AGX_OK)
 			for(int i=0;i<64;i++){ double gx=0.1*(i-32),u=0.5+0.01*i; double ref=gx/(1.0+exp(-gx))*u; float e=fabsf(mem[128+i]-(float)ref); if(e>derr)derr=e; }
 	}
@@ -1254,6 +1266,7 @@ static int32_t m4_bench_kllm_dyn(int argc, char** argv, char* buf, uint32_t len)
 		"kllm dyn: id=%d static rc=%d err=%.6f | dynamic rc=%d err=%.6f %s\n",
 		dyn_id, src, serr, drc, derr,
 		(src==AGX_OK && drc==AGX_OK && serr<0.02f && derr<0.02f) ? "PASS" : "FAIL");
+	slog("%s", buf);
 	return 0;
 }
 
