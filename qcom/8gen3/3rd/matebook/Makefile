@@ -3,9 +3,11 @@ all:
 	cd drivers/himaxd; $(MAKE)
 	cd drivers/rtc; $(MAKE)
 	cd drivers/powerd; $(MAKE)
+	cd drivers/vpud; $(MAKE)
 
 clean:	
 	cd drivers/himaxd; $(MAKE) clean
 	cd drivers/rtc; $(MAKE) clean
 	cd drivers/powerd; $(MAKE) clean
+	cd drivers/vpud; $(MAKE) clean
 	rm -fr build
