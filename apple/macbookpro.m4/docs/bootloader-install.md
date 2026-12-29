@@ -62,7 +62,7 @@ python3 tools/m1n1-install/prepare_j604_assets.py \
 
 - stage1 m1n1：`d3ad61ff03458cabd1928d1b249a3abefcedd888514c63b109f0aee47efd9cc9`（Gravity CDN `/boot/m1n1.bin`）；
 - stage2 基础镜像：`e03f8678355e8fdeb6d4906f526a30d25d9896b1d35ac0c7ce774f82aed20ac6`（含 `apple,j604` / `MacBook Pro J604`）；默认用新 Ewok logo 替换 stage2 logo 区后输出 `base/m1n1-boot.bin`，SHA-256 `3aa2efc583931837404d891d671a42066444b719d5f6b4a8ebc8dc076a149d6d`（`base/m1n1-boot-stage2-base.bin` 保留基础副本）；
-- 启动盘图标：`tools/m1n1-install/ewokos_startup_disk.icns`（透明背景，SHA-256 `b277d40f1ca20a03997b4a40ff282e44daea06ef3b0fe973af46695c11effdb3`）；
+- 启动盘图标：`tools/m1n1-install/ewokos_startup_disk.icns`（透明背景，SHA-256 `fc5bf44d2e7b90a63434c198684d5bcac39eb16ac8c8248957dc95771a0790e7`）；
 - 解码 Recovery DMG：`eeda386b1fb66a313cadef26e3e7ee06643d4d5ea8b3330a411a118ac7d14ed3`（26.6.2 / 25G83）；
 - 缺失的 `j604` 专属 restore 成员按 IPSW HTTP Range 只取所需文件，无需下载完整 IPSW。
 
