@@ -211,8 +211,10 @@ int32_t bsp_g3d_clear(uint32_t *fb, ewokos_addr_t fb_phy, int32_t w,
  * Both kernels are registered through the shared kllm cache; the draw path
  * dispatches them with agx_dispatch_kllm over the fixed-role VA bindings.
  * The SSBO contract mirrors the generated kernels: xform 0=vout 1=attr,
- * raster 0=fb 1=vout 2=depth, params SSBO at binding 3 (dword params route),
- * plus optional soft-texture SSBOs at bindings 4..7. */
+ * raster 0=fb 1=vout with 2=depth OPTIONAL (the compiler's buffer map only
+ * records accessed bindings, so a no-depth imgui texcol raster carries only
+ * {0,1,4}), params SSBO at binding 3 (dword params route), plus optional
+ * soft-texture SSBOs at bindings 4..7. */
 
 static int g3d_v2_ssbo_set(const m4_pgl_kernel2_t *k, uint32_t nssbo)
 {
@@ -231,7 +233,10 @@ static int g3d_v2_ssbo_set(const m4_pgl_kernel2_t *k, uint32_t nssbo)
 		/* bindings 4..7: extra buffer SSBOs (soft textures); uniqueness
 		   is enforced by the compiler */
 	}
-	return seen == (1u << nssbo) - 1u;
+	/* fb + vout are mandatory; depth (bit 2) may be absent when the
+	   kernel never accesses it.  Bits 4..7 never enter seen, so for the
+	   xform (nssbo 2) this still demands exactly {0,1}. */
+	return (seen & 3u) == 3u;
 }
 
 static int32_t g3d_program_v2(const void *blob, uint32_t size)
@@ -240,22 +245,44 @@ static int32_t g3d_program_v2(const void *blob, uint32_t size)
 		return G2D_ERR_NOT_SUPPORTED;
 	m4_pgl_blob2_t b;
 	memcpy(&b, blob, sizeof(b));
-	if(b.hdr.geom_kind != 5 || b.nkernels != 2 ||
+	if((b.hdr.geom_kind != 5u && b.hdr.geom_kind != 6u &&
+			b.hdr.geom_kind != 7u) || b.nkernels != 2 ||
 			b.vout_stride < 8u || b.vout_stride > 32u ||
 			b.attr_stride == 0 || b.attr_stride > 64u ||
 			b.hdr.xform_unif_dwords != b.kern[0].unif_dwords ||
-			b.hdr.raster_unif_dwords != b.kern[1].unif_dwords)
+			b.hdr.raster_unif_dwords != b.kern[1].unif_dwords ||
+			b.kern[0].unif_dwords > 64u ||
+			b.kern[1].unif_dwords > 64u)
 		return G2D_ERR_NOT_SUPPORTED;
-	/* xform is 8x8x1 in both raster shapes; raster is lane-per-triangle
-	   16x16 (tpw 256) or cooperative one-workgroup-per-triangle 8x8 (tpw 0). */
+	/* xform is 8x8x1 in every shape.  kind 5: raster is lane-per-triangle
+	   16x16 (tpw 256) or cooperative one-workgroup-per-triangle 8x8 (tpw 0);
+	   kind 6 (ordered depth/colour passes): 16x16 lane-per-triangle with the
+	   uPass uniform offset in reserved; kind 7 (pixel-ordered): 16x16 with
+	   geom_tpw 0, the daemon launches the pixel grid. */
 	const m4_pgl_kernel2_t *x = &b.kern[0];
 	const m4_pgl_kernel2_t *r = &b.kern[1];
 	if(x->local[0] != 8u || x->local[1] != 8u || x->local[2] != 1u)
 		return G2D_ERR_NOT_SUPPORTED;
-	if(!((b.hdr.geom_tpw == 256u && r->local[0] == 16u &&
-	      r->local[1] == 16u && r->local[2] == 1u) ||
-	     (b.hdr.geom_tpw == 0u && r->local[0] == 8u &&
-	      r->local[1] == 8u && r->local[2] == 1u)))
+	int shape_ok = 0;
+	if(b.hdr.geom_kind == 6u) {
+		shape_ok = b.hdr.geom_tpw == 256u &&
+			r->local[0] == 16u && r->local[1] == 16u &&
+			r->local[2] == 1u &&
+			b.reserved < b.hdr.raster_unif_dwords;
+	} else if(b.hdr.geom_kind == 7u) {
+		shape_ok = b.hdr.geom_tpw == 0u &&
+			r->local[0] == 16u && r->local[1] == 16u &&
+			r->local[2] == 1u &&
+			b.reserved < b.hdr.raster_unif_dwords;
+	} else {
+		shape_ok = (b.hdr.geom_tpw == 256u && r->local[0] == 16u &&
+			r->local[1] == 16u && r->local[2] == 1u) ||
+			(b.hdr.geom_tpw == 0u && r->local[0] == 8u &&
+			r->local[1] == 8u && r->local[2] == 1u) ||
+			(b.hdr.geom_tpw == 0u && r->local[0] == 16u &&
+			r->local[1] == 16u && r->local[2] == 1u);
+	}
+	if(!shape_ok)
 		return G2D_ERR_NOT_SUPPORTED;
 	if(!g3d_v2_ssbo_set(x, 2u) || !g3d_v2_ssbo_set(r, 3u))
 		return G2D_ERR_NOT_SUPPORTED;
@@ -669,18 +696,37 @@ static int32_t bsp_g3d_draw_v2(int32_t prog_handle, ewokos_addr_t fb_phy,
 	}
 	jobs[1].gz = 1;
 	/* kind 6: one raster kernel, dispatched twice with the daemon-patched
-	   uPass uniform (0 = depth prepass, 1 = colour pass). */
+	   uPass uniform (0 = depth prepass, 1 = colour pass).  kind 7: the same
+	   double-dispatch rides the pixel-ordered binning (0 = publish per-tile
+	   candidate masks into the depth slot, 1 = ordered colour walk); when
+	   the mask buffer would not fit the depth allocation, a single dispatch
+	   with uPass 2 walks every triangle instead. */
 	uint32_t p0[64], p1[64];
 	const uint32_t *rparams = (const uint32_t *)unif + split;
-	if(kind == 6u) {
+	int dual = 0;
+	if(kind == 6u || kind == 7u) {
 		if(runif == 0 || b->reserved >= runif)
 			goto done;
 		memset(p0, 0, sizeof(p0));
 		memset(p1, 0, sizeof(p1));
 		memcpy(p0, rparams, (size_t)runif * 4u);
 		memcpy(p1, rparams, (size_t)runif * 4u);
-		p0[b->reserved] = 0u;
-		p1[b->reserved] = 1u;
+		if(kind == 6u) {
+			p0[b->reserved] = 0u;
+			p1[b->reserved] = 1u;
+			dual = 1;
+		} else {
+			uint64_t tiles = (uint64_t)((w + 15) / 16) *
+				(uint64_t)((h + 15) / 16);
+			uint64_t chunks = (ntris + 2047u) / 2048u;
+			if(tiles * 64u * chunks * 4u <= z_bytes) {
+				p0[b->reserved] = 0u;
+				p1[b->reserved] = 1u;
+				dual = 1;
+			} else {
+				p0[b->reserved] = 2u;
+			}
+		}
 		jobs[1].params = p0;
 	} else {
 		jobs[1].params = rparams;
@@ -695,7 +741,7 @@ static int32_t bsp_g3d_draw_v2(int32_t prog_handle, ewokos_addr_t fb_phy,
 			jobs[1].res_va[rb] = tex_va[rb - 4u];
 	}
 	uint32_t njobs = 2;
-	if(kind == 6u) {
+	if(dual) {
 		jobs[2] = jobs[1];
 		jobs[2].params = p1;
 		njobs = 3;
@@ -750,22 +796,19 @@ int32_t bsp_g3d_draw(ewokos_addr_t fb_phy, int32_t w, int32_t h,
 	if(xk == M4_PGL_SHADER_XFORM_COLOR &&
 			rk == M4_PGL_SHADER_RASTER)
 		fused_kind = 1;
+	/* Texcol (ImGui) uses the standalone xform_texcol + raster_texcol blobs.
+	 * NOTE: both the fused and standalone vendored texcol blobs render the
+	 * HUD too dark (framebuffer-verified); their codegen diverges from the
+	 * live geom_raster_texcol source the CPU interpreter runs correctly.
+	 * Do NOT decline texcol here: a backend G2D_ERR_NOT_SUPPORTED latches
+	 * the GPU off process-wide in pgl_g3d and crashes mixed GPU/CPU frames.
+	 * The brightness fix belongs client-side (engine per-draw CPU decline). */
 	int use_depth = (rk != M4_PGL_SHADER_RASTER_TEXCOL);
 	int textured = (rk == M4_PGL_SHADER_RASTER_TEX ||
 			rk == M4_PGL_SHADER_RASTER_TEXCOL);
 	int instanced = (xk == M4_PGL_SHADER_XFORM_INST ||
 			xk == M4_PGL_SHADER_XFORM_INSTLIT);
 	int texcol = (xk == M4_PGL_SHADER_XFORM_TEXCOL);
-	/* Both the fused (AGX_SHADER_FUSED_TEXCOL) and the standalone
-	 * xform_texcol + raster_texcol vendored blobs render the ImGui HUD too
-	 * dark (framebuffer-verified: glyph text dim while opaque quads stay
-	 * bright).  Their precompiled blend/texture codegen diverges from the
-	 * live geom_raster_texcol source that the CPU interpreter runs
-	 * correctly.  Decline texcol on this backend so the engine latches the
-	 * CPU interpreter for colour-modulated textured (ImGui) draws; the
-	 * colour/lit/tex geometry kernels stay on the GPU. */
-	if(texcol)
-		return G2D_ERR_NOT_SUPPORTED;
 
 	if(use_depth && (z_phy == 0 || z_stride != stride))
 		return G2D_ERR_NOT_SUPPORTED;

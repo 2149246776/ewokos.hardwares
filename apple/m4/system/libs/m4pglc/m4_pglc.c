@@ -64,7 +64,7 @@ static const struct m4_unif raster_texcol_unif[] = {
 	{ "uViewportWH", 0, 2 }, { "uFbStride", 2, 1 },
 	{ "uTriFirst", 3, 1 }, { "uTriCount", 4, 1 },
 	{ "uTexW", 5, 1 }, { "uTexH", 6, 1 },
-	{ "uScissor", 8, 4 },
+	{ "uScissor", 7, 4 },
 };
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
@@ -90,7 +90,7 @@ static const struct m4_kernel m4_kernels[] = {
 	M4_KERNEL(geom_xform_instlit_cs_glsl, M4_PGL_SHADER_XFORM_INSTLIT, 8, 8, 4, 12, xform_inst_unif),
 	M4_KERNEL(geom_raster_cs_glsl, M4_PGL_SHADER_RASTER, 16, 16, 3, 8, raster_unif),
 	M4_KERNEL(geom_raster_tex_cs_glsl, M4_PGL_SHADER_RASTER_TEX, 8, 8, 4, 8, raster_tex_unif),
-	M4_KERNEL(geom_raster_texcol_cs_glsl, M4_PGL_SHADER_RASTER_TEXCOL, 16, 16, 4, 12, raster_texcol_unif),
+	M4_KERNEL(geom_raster_texcol_cs_glsl, M4_PGL_SHADER_RASTER_TEXCOL, 16, 16, 4, 11, raster_texcol_unif),
 };
 
 static const struct m4_kernel* find_kernel_by_src(const char *src)
@@ -405,6 +405,27 @@ bool pglc_compile_compute_raw(const char *cs_src,
 	return true;
 }
 
+/* Always compile for real (dynamic v2 route), bypassing the fixed-kernel
+ * strcmp lookup.  Used by the GLES colour-modulated textured (imgui) pair so
+ * it rides the same proven real-compiled dispatch as Vulkan instead of the
+ * stale static vendored blobs. */
+bool pglc_compile_compute_real(const char *cs_src, struct pglc_program *res)
+{
+	if (!res)
+		return false;
+	memset(res, 0, sizeof(*res));
+	if (!cs_src) {
+		snprintf(res->log, sizeof(res->log),
+			 "m4pglc: compute source is required");
+		return false;
+	}
+	if (!m4_real_compile(cs_src, &res->stage[PGLC_STAGE_COMPUTE],
+			     res->log, sizeof(res->log)))
+		return false;
+	res->success = true;
+	return true;
+}
+
 /* pglc_compile_set_cs_local_size lives in the shared frontend
  * (pglcompiler_frontend.cpp), merged into this archive by the Makefile. */
 
@@ -441,10 +462,14 @@ static uint32_t pad4(uint32_t n)
 }
 
 /* The geom kind-5 kernels bind a fixed SSBO set (xform: 0=vout 1=attr;
- * raster: 0=fb 1=vout 2=depth) plus the params SSBO at 3 (dword-indexed params
- * route), and optionally extra buffer SSBOs at bindings 4..7 (soft-texture
- * raster).  Validate the profile against that contract so a mis-bound kernel
- * is declined here rather than corrupting memory on the GPU. */
+ * raster: 0=fb 1=vout, 2=depth OPTIONAL) plus the params SSBO at 3
+ * (dword-indexed params route), and optionally extra buffer SSBOs at
+ * bindings 4..7 (soft-texture raster).  The depth binding is optional
+ * because the compiler's buffer map only records ACCESSED bindings: a
+ * no-depth raster (imgui texcol) declares depth[] but never reads it, so
+ * NIR drops it and the profile carries only {0,1,4}.  Validate the profile
+ * against that contract so a mis-bound kernel is declined here rather than
+ * corrupting memory on the GPU. */
 static bool m4_v2_ssbo_set(const struct m4_real_stage *rs, uint32_t nssbo)
 {
 	const struct agx_apple9_compute_profile *p = &rs->sh.profile;
@@ -463,7 +488,9 @@ static bool m4_v2_ssbo_set(const struct m4_real_stage *rs, uint32_t nssbo)
 		/* bindings 4..7: extra buffer SSBOs (soft textures); uniqueness
 		 * is enforced by m4_real_compile */
 	}
-	return seen == (1u << nssbo) - 1u;
+	/* fb + vout are mandatory; depth (bit 2) may be absent when the
+	 * kernel never accesses it (see the comment above). */
+	return (seen & 3u) == 3u && (seen & ~7u) == 0u;
 }
 
 static void m4_v2_fill_kernel(m4_pgl_kernel2_t *k, const struct m4_real_stage *rs,
@@ -619,7 +646,9 @@ uint32_t pglc_program_serialize(const struct pglc_program *main_prog,
 		uint32_t reserved = 0xffffffffu;
 		if (opts->geom_kind == 5) {
 			/* kind 5: raster is either the lane-per-triangle 16x16
-			 * (tpw 256) or the cooperative 8x8 (tpw 0) shape. */
+			 * (tpw 256) or the cooperative 8x8 (tpw 0) shape, or the
+			 * cooperative 16x16 one-workgroup-per-triangle (tpw 0)
+			 * shape used by the GLES imgui texcol raster. */
 			if (!((opts->geom_tpw == 256u &&
 			       r->sh.profile.local_size[0] == 16 &&
 			       r->sh.profile.local_size[1] == 16 &&
@@ -627,6 +656,10 @@ uint32_t pglc_program_serialize(const struct pglc_program *main_prog,
 			      (opts->geom_tpw == 0u &&
 			       r->sh.profile.local_size[0] == 8 &&
 			       r->sh.profile.local_size[1] == 8 &&
+			       r->sh.profile.local_size[2] == 1) ||
+			      (opts->geom_tpw == 0u &&
+			       r->sh.profile.local_size[0] == 16 &&
+			       r->sh.profile.local_size[1] == 16 &&
 			       r->sh.profile.local_size[2] == 1)))
 				return 0;
 		} else if (opts->geom_kind == 6) {
@@ -648,13 +681,23 @@ uint32_t pglc_program_serialize(const struct pglc_program *main_prog,
 			if (reserved >= r->sh.uniform_blob_dwords)
 				return 0;
 		} else {
-			/* kind 7 (pixel-ordered): raster is 16x16 with one lane
-			 * per pixel; geom_tpw 0 makes the daemon launch the
-			 * pixel grid. */
+			/* kind 7 (pixel-ordered, two-pass tiled binning): raster
+			 * is 16x16 with one lane per pixel; geom_tpw 0 makes the
+			 * daemon launch the pixel grid.  Record the uPass dword
+			 * offset so the daemon can dispatch the bin pass (0) and
+			 * the colour pass (1) separately. */
 			if (opts->geom_tpw != 0u ||
 			    r->sh.profile.local_size[0] != 16 ||
 			    r->sh.profile.local_size[1] != 16 ||
 			    r->sh.profile.local_size[2] != 1)
+				return 0;
+			for (uint32_t i = 0; i < r->sh.num_uniforms; i++) {
+				if (strcmp(r->sh.uniforms[i].name, "uPass") == 0) {
+					reserved = r->sh.uniforms[i].dword_offset;
+					break;
+				}
+			}
+			if (reserved >= r->sh.uniform_blob_dwords)
 				return 0;
 		}
 		if (!m4_v2_ssbo_set(x, 2) || !m4_v2_ssbo_set(r, 3))

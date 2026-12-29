@@ -87,6 +87,14 @@ $(GRAPH_TEST): $(ARCH)/test/graph.o $(KUDA_LIB) $(BSP_LIB)
 		--start-group $(BSP_LIB) $(KUDA_LIB) --end-group \
 		-L$(BUILD_DIR)/lib $(TEST_GPU_LIB) $(EWOK_LIBC) -o $@
 
+JOBCOST = $(BUILD_DIR)/rootfs/bin/kuda_jobcost
+jobcost: $(JOBCOST)
+$(JOBCOST): $(ARCH)/test/jobcost.o $(KUDA_LIB) $(BSP_LIB)
+	@mkdir -p $(dir $@)
+	$(LD) -Ttext=100 $< -u kuda_backend_bsp -u kuda_sim_module_ops \
+		--start-group $(BSP_LIB) $(KUDA_LIB) --end-group \
+		-L$(BUILD_DIR)/lib $(TEST_GPU_LIB) $(EWOK_LIBC) -o $@
+
 $(ARCH)/test/%.o: test/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
