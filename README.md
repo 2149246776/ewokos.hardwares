@@ -217,8 +217,9 @@ plain framebuffer with the software/NEON/SSE `bsp_g2d` paths.
   the separate **VIC** engine handles 2D (fill/blit/scale/rotate) and is
   integrated into the xwin desktop. Build gate `PGL_G3D=yes`.
 - **drivers**: `ga10bd`, `gpud`, `fbdisplayd`, `fand`, `gpiod`, `i2cd`,
-  `pcied`, `uartd`, `net`, plus probe/diag tools (`vicprobe`, `dceprobe`,
-  `bpmpdiag`, `g3dtest`, `orinmon`).
+  `pcied`, `uartd`, `net`, `wland` (RTL8822CE: scan, WPA2-PSK/CCMP, netd data
+  path), plus probe/diag tools (`vicprobe`, `dceprobe`, `bpmpdiag`, `g3dtest`,
+  `orinmon`, `wifiprobe`).
 - **docs/**: `ga10b-3d-handover.md`, `nvcompiler-handover.md`,
   `vic-2d-handover.md`, `display-4k-handover.md` — register-level evidence
   for the whole bring-up.
