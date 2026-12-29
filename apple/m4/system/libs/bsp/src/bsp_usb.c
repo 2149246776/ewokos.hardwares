@@ -428,24 +428,6 @@ int bsp_usb_atc_owned_by_display(int atc_idx) {
     return _display_owned_atc[atc_idx] ? 1 : 0;
 }
 
-static void bsp_usb_write_state(void) {
-    int fd = open("/tmp/usb_state", O_WRONLY | O_CREAT | O_TRUNC);
-    if (fd < 0)
-        return;
-    char b[192];
-    int n = snprintf(b, sizeof(b),
-            "controllers=%d root_ports=%d x0=%u x1=%u x2=%u x3=%u present=%d%d%d%d display_atc=%d%d%d%d\n",
-            _xhci_found,
-            bsp_usb_root_port_count(),
-            _xhc_ports[0], _xhc_ports[1], _xhc_ports[2], _xhc_ports[3],
-            _xhcs[0].present, _xhcs[1].present, _xhcs[2].present, _xhcs[3].present,
-            _display_owned_atc[0], _display_owned_atc[1],
-            _display_owned_atc[2], _display_owned_atc[3]);
-    if (n > 0)
-        (void)write(fd, b, (size_t)n);
-    close(fd);
-}
-
 static int xhci_bring_up(void) {
     int found = 0;
     sys_info_t si;
@@ -574,7 +556,6 @@ int bsp_usb_init(void) {
     if (uhci_port_count() == 0 && xhci_port_count() == 0) {
         slog("bsp_usb: no usb controller found, running without usb\n");
     }
-    bsp_usb_write_state();
     slog("bsp_usb: init ready root_ports=%d xhci_irq=%u\n",
             bsp_usb_root_port_count(), irq_enabled);
     return 0;
@@ -622,7 +603,6 @@ int bsp_usb_reinit(void) {
         }
     }
     _xhci_found = found;
-    bsp_usb_write_state();
     return (found > 0 || uhci_port_count() > 0) ? 0 : -1;
 }
 
@@ -663,7 +643,6 @@ int bsp_usb_reorient_pd_port(int pd_port, int flip) {
     }
     slog("bsp_usb: xhci%d reoriented flip=%d ports=%u\n",
             idx, _usbc_flip[idx], _xhc_ports[idx]);
-    bsp_usb_write_state();
     return 0;
 }
 
@@ -839,8 +818,15 @@ bsp_usb_dev_t* bsp_usb_device_attach(int root_port, int speed,
         if (xhci_device_attach(hc, hc_port, speed_to_xhci(speed),
                 parent_hub != NULL ? &parent_hub->xdev : NULL, hub_port,
                 &dev->xdev) != 0) {
-            slog("bsp_usb: xhci attach failed port=%d speed=%d\n",
-                    root_port, speed);
+            /* a dead port is re-attached forever by the upper layer; log the
+               failure once per window so it cannot flood /dev/log */
+            static uint64_t last_attach_fail_ms;
+            uint64_t now_ms = kernel_tic_ms(0);
+            if (now_ms - last_attach_fail_ms >= 5000u) {
+                last_attach_fail_ms = now_ms;
+                slog("bsp_usb: xhci attach failed port=%d speed=%d\n",
+                        root_port, speed);
+            }
             return NULL;
         }
         slog("bsp_usb: xhci%d local=%d root=%d attached slot=%u speed=%d\n",

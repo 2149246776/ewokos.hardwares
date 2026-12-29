@@ -16,7 +16,7 @@
  *   body 28B:          77 00 2a 41 00 00 00 00
  *                      77 01 <entry word> 00 00 00 02
  *                      80 00 f7 00 2a 00 00 00
- *                      00 00 00 00
+ *                      00 00 00 <atomic frame size>
  *   argument_word x(2N+2): dst=i, src=18+i, wait=false (0x0b instruction,
  *                      moves reg18+ into the main's argument window)
  *   branch 10B:        0f 00 54 + 48-bit LE disp (relative to the branch
@@ -48,11 +48,14 @@ size_t m4_blob_launch_body_offset(unsigned resource_count);
 
 /* Synthesize a launch blob. entry_offset must be 64B-aligned and < 0x8000
  * (the 9-bit entry-word field); pass 0 when the runtime assigns it later.
+ * atomic_frame_size is profile->atomic_frame_size (4 when the shader uses
+ * atomics, 0 otherwise) and fills the launch's body trailing byte (field at
+ * body offset 23); a shader with atomics never retires without it.
  * resource_count <= 18. Returns a malloc-backed blob (caller frees) or NULL
  * on invalid arguments / OOM. All VA literals are zero placeholders patched
  * per dispatch by agx_dispatch_kllm. */
 uint8_t *m4_blob_launch(unsigned resource_count, uint32_t entry_offset,
-                        size_t *out_size);
+                        uint16_t atomic_frame_size, size_t *out_size);
 
 /* Rewrite the entry word of a synthesized launch in place (runtime shader
  * registration). Returns false on invalid entry_offset. */

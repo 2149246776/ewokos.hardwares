@@ -298,8 +298,16 @@ m4_pglc_compile_compute(const char *src, unsigned version, bool is_es,
                if (const_buffer_index(idx, 0, &bi, 0)) {
                   if (bi == M4_PARAMS_SSBO_BLOCK)
                      binding = 3;   /* default-block params -> AGX params page */
-                  else
+                  else {
                      binding = pglc_fe_ssbo_binding(sh, bi);
+                     /* AGX binding 3 is reserved for the params page
+                      * (agx_dispatch_kllm resolves b==3 to AGX_PARAMS_VA):
+                      * dense pointer bindings 3.. shift up by one so a 4th+
+                      * pointer cannot collide with it.  The params_as_ssbo
+                      * (Vulkan geom) GLSL already declares 3 skipped. */
+                     if (!params_as_ssbo && binding >= 3u)
+                        binding++;
+                  }
                   remap = true;
                }
             }

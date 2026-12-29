@@ -260,7 +260,7 @@ static bool m4_real_compile(const char *src, struct pglc_stage *st,
 
 	size_t pre_n = 0;
 	uint8_t *pre = m4_blob_preamble(rc, &pre_n);
-	rs->launch = m4_blob_launch(rc, 0, &lsz);
+	rs->launch = m4_blob_launch(rc, 0, rs->sh.profile.atomic_frame_size, &lsz);
 	rs->main = (uint8_t *)malloc(rs->sh.main_size + pre_n);
 	if (!pre || !rs->launch || !rs->main ||
 	    pre_n != M4_BLOB_PREAMBLE_BYTES) {
@@ -442,8 +442,9 @@ static uint32_t pad4(uint32_t n)
 
 /* The geom kind-5 kernels bind a fixed SSBO set (xform: 0=vout 1=attr;
  * raster: 0=fb 1=vout 2=depth) plus the params SSBO at 3 (dword-indexed params
- * route).  Validate the profile against that contract so a mis-bound kernel is
- * declined here rather than corrupting memory on the GPU. */
+ * route), and optionally extra buffer SSBOs at bindings 4..7 (soft-texture
+ * raster).  Validate the profile against that contract so a mis-bound kernel
+ * is declined here rather than corrupting memory on the GPU. */
 static bool m4_v2_ssbo_set(const struct m4_real_stage *rs, uint32_t nssbo)
 {
 	const struct agx_apple9_compute_profile *p = &rs->sh.profile;
@@ -452,9 +453,15 @@ static bool m4_v2_ssbo_set(const struct m4_real_stage *rs, uint32_t nssbo)
 		uint32_t b = p->resource_binding[i];
 		if (b == 3 || p->resource_kind[i] == AGX_APPLE9_COMPUTE_RESOURCE_UBO)
 			continue;   /* params page at binding 3, not a buffer SSBO */
-		if (b >= nssbo || (seen & (1u << b)))
+		if (b >= 8)
 			return false;
-		seen |= 1u << b;
+		if (b < nssbo) {
+			if (seen & (1u << b))
+				return false;
+			seen |= 1u << b;
+		}
+		/* bindings 4..7: extra buffer SSBOs (soft textures); uniqueness
+		 * is enforced by m4_real_compile */
 	}
 	return seen == (1u << nssbo) - 1u;
 }

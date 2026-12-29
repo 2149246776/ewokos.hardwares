@@ -41,9 +41,10 @@ entry_word(uint8_t out[8], uint32_t entry_offset)
 }
 
 uint8_t *
-m4_blob_launch(unsigned n, uint32_t entry_offset, size_t *out_size)
+m4_blob_launch(unsigned n, uint32_t entry_offset, uint16_t atomic_frame_size,
+               size_t *out_size)
 {
-   if (n > AGX_APPLE9_COMPUTE_MAX_RESOURCES)
+   if (n > AGX_APPLE9_COMPUTE_MAX_RESOURCES || atomic_frame_size > 0xffu)
       return NULL;
    size_t sz = m4_blob_launch_size(n);
    uint8_t *b = (uint8_t *)calloc(1, sz);
@@ -73,6 +74,9 @@ m4_blob_launch(unsigned n, uint32_t entry_offset, size_t *out_size)
       return NULL;
    }
    memcpy(b + off + 16, body2, sizeof(body2));
+   /* body byte 23 = the launch's atomic frame size field: a shader with
+    * atomics never retires when it is 0 (device-verified). */
+   b[off + 16 + 7] = (uint8_t)atomic_frame_size;
    off += M4_LAUNCH_BODY_BYTES;
 
    /* argument words: move reg18+i into argument window slot i. The first

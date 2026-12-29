@@ -942,8 +942,15 @@ int xhci_device_attach(xhci_hc_t* hc, int root_port, int speed,
             (uint32_t)(dev->in_ctx_phys >> 32), 0,
             TRB_TYPE(TRB_ADDR_DEV) | ((uint32_t)slot_id << 24), NULL);
     if (code != CC_SUCCESS) {
-        slog("xhci%d: address device slot=%u failed code=%d\n",
-                hc->id, slot_id, code);
+        /* a failing device is re-addressed on every retry; rate-limit this
+           failure so a dead port cannot flood /dev/log */
+        static uint64_t last_addr_fail_ms;
+        uint64_t now_ms = kernel_tic_ms(0);
+        if (now_ms - last_addr_fail_ms >= 5000u) {
+            last_addr_fail_ms = now_ms;
+            slog("xhci%d: address device slot=%u failed code=%d\n",
+                    hc->id, slot_id, code);
+        }
         if (parent_hub == NULL && root_port >= 1 && root_port <= 32)
             hc->port_retry_mask |= 1u << (root_port - 1);
         xhci_device_detach(dev);

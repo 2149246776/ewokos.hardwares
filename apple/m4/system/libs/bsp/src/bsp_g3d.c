@@ -52,7 +52,6 @@ typedef struct {
 } g3d_prog_t;
 
 static g3d_prog_t g_progs[M4_G3D_MAX_PROGS];
-static int g_dbg_left;   /* TEMP-DIAG */
 static uint8_t *g_vout_cpu;
 static ewokos_addr_t g_vout_phy;
 static uint8_t *g_xunif_cpu;
@@ -212,7 +211,8 @@ int32_t bsp_g3d_clear(uint32_t *fb, ewokos_addr_t fb_phy, int32_t w,
  * Both kernels are registered through the shared kllm cache; the draw path
  * dispatches them with agx_dispatch_kllm over the fixed-role VA bindings.
  * The SSBO contract mirrors the generated kernels: xform 0=vout 1=attr,
- * raster 0=fb 1=vout 2=depth, params SSBO at binding 3 (dword params route). */
+ * raster 0=fb 1=vout 2=depth, params SSBO at binding 3 (dword params route),
+ * plus optional soft-texture SSBOs at bindings 4..7. */
 
 static int g3d_v2_ssbo_set(const m4_pgl_kernel2_t *k, uint32_t nssbo)
 {
@@ -221,9 +221,15 @@ static int g3d_v2_ssbo_set(const m4_pgl_kernel2_t *k, uint32_t nssbo)
 		uint32_t b = k->resource_binding[i];
 		if(b == 3u || k->resource_kind[i] == 1u)
 			continue;   /* params page at binding 3, not a buffer SSBO */
-		if(b >= nssbo || (seen & (1u << b)))
+		if(b >= 8u)
 			return 0;
-		seen |= 1u << b;
+		if(b < nssbo) {
+			if(seen & (1u << b))
+				return 0;
+			seen |= 1u << b;
+		}
+		/* bindings 4..7: extra buffer SSBOs (soft textures); uniqueness
+		   is enforced by the compiler */
 	}
 	return seen == (1u << nssbo) - 1u;
 }
@@ -272,7 +278,6 @@ static int32_t g3d_program_v2(const void *blob, uint32_t size)
 			g_progs[slot].b2 = b;
 			g_progs[slot].sid[0] = sx;
 			g_progs[slot].sid[1] = sr;
-			g_dbg_left = 4;   /* TEMP-DIAG: re-arm the draw dump per program */
 		}
 	}
 	bsp_m4_gpu_unlock();
@@ -535,7 +540,7 @@ static int32_t bsp_g3d_draw_v2(int32_t prog_handle, ewokos_addr_t fb_phy,
 		int32_t w, int32_t h, uint32_t stride, uint32_t fmt, uint32_t mode,
 		uint32_t nverts, ewokos_addr_t pos_phy, ewokos_addr_t z_phy,
 		uint32_t z_stride, uint8_t first_frame, uint32_t clear_rgba,
-		const void *unif, uint32_t num_uniforms)
+		const void *unif, uint32_t num_uniforms, const void *ctex)
 {
 	const g3d_prog_t *p = &g_progs[prog_handle];
 	const m4_pgl_blob2_t *b = &p->b2;
@@ -576,6 +581,33 @@ static int32_t bsp_g3d_draw_v2(int32_t prog_handle, ewokos_addr_t fb_phy,
 			(uint64_t)z_phy, (uint32_t)z_bytes);
 	if(!vout_va || !attr_va || !fb_va || !z_va)
 		goto done;
+
+	/* soft-texture raster: the raster kernel reads RGBA8 texels from SSBOs at
+	   bindings 4+unit; bind each referenced unit into its CL VA slot. */
+	uint64_t tex_va[4] = {0, 0, 0, 0};
+	const m4_pgl_kernel2_t *rk = &b->kern[1];
+	const g2d_pgl_ctex_t *c = (const g2d_pgl_ctex_t *)ctex;
+	for(uint32_t i = 0; i < rk->resource_count; i++) {
+		uint32_t rb = rk->resource_binding[i];
+		if(rb < 4u)
+			continue;   /* fixed SSBOs / params page */
+		uint32_t unit = rb - 4u;
+		if(unit >= 4u || !c || c->ctex_phy[unit] == 0 ||
+				c->ctex_w[unit] == 0 || c->ctex_h[unit] == 0 ||
+				c->ctex_tiling[unit] != 0)
+			goto done;
+		uint32_t sw = c->ctex_stride[unit] ? c->ctex_stride[unit] :
+				c->ctex_w[unit] * 4u;
+		if(sw < c->ctex_w[unit] * 4u || (sw & 3u) != 0)
+			goto done;
+		uint64_t bytes = (uint64_t)sw * c->ctex_h[unit];
+		if(bytes == 0 || bytes > 0xffffffffULL)
+			goto done;
+		tex_va[unit] = m4_kllm_bind(M4_KLLM_VA_CL0 + unit,
+				(uint64_t)c->ctex_phy[unit], (uint32_t)bytes);
+		if(!tex_va[unit])
+			goto done;
+	}
 
 	if(first_frame) {
 		uint32_t c = clear_rgba;
@@ -634,42 +666,16 @@ static int32_t bsp_g3d_draw_v2(int32_t prog_handle, ewokos_addr_t fb_phy,
 	jobs[1].res_va[0] = fb_va;
 	jobs[1].res_va[1] = vout_va;
 	jobs[1].res_va[2] = z_va;
+	for(uint32_t i = 0; i < rk->resource_count; i++) {
+		uint32_t rb = rk->resource_binding[i];
+		if(rb >= 4u)
+			jobs[1].res_va[rb] = tex_va[rb - 4u];
+	}
 	int rc = agx_dispatch_kllm(jobs, 2);
 	if(rc != AGX_OK) {
 		klog("m4 g3d: v2 batch fail n=%u rc=%d\n", nverts, rc);
 		result = g3d_result(rc);
 		goto done;
-	}
-	{
-		if(g_dbg_left > 0) {
-			g_dbg_left--;
-			const float *vo = (const float *)g_vout_cpu;
-			const uint32_t *u = (const uint32_t *)unif;
-			FILE *df = fopen("/tmp/g3d.dbg", "a");
-			if(df) {
-				fprintf(df, "n=%u split=%u runif=%u astr=%u vstr=%u tpw=%u gx0=%u gx1=%u fbphy=%llx posphy=%llx\n",
-						nverts, split, runif, b->attr_stride, b->vout_stride,
-						tpw, jobs[0].gx, jobs[1].gx,
-						(unsigned long long)fb_phy, (unsigned long long)pos_phy);
-				fprintf(df, "unif0..7=%08x %08x %08x %08x %08x %08x %08x %08x\n",
-						u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7]);
-				fprintf(df, "vout0=%.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f\n",
-						vo[0], vo[1], vo[2], vo[3], vo[4], vo[5],
-						vo[6], vo[7], vo[8], vo[9], vo[10], vo[11]);
-				fprintf(df, "vout100=%.3f %.3f %.3f %.3f\n",
-						vo[100*12], vo[100*12+1], vo[100*12+2], vo[100*12+3]);
-				uint32_t amsz = 0;
-				const float *ap = (const float *)m4_g3d_map_phy_cached(
-						&g_sub_map_pos, M4_G3D_SUB_POS_VA, pos_phy,
-						nverts * b->attr_stride * 4u, &amsz);
-				if(ap)
-					fprintf(df, "attr0=%.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f\n",
-							ap[0], ap[1], ap[2], ap[3], ap[4], ap[5], ap[6], ap[7]);
-				else
-					fprintf(df, "attr0=MAP_FAIL\n");
-				fclose(df);
-			}
-		}
 	}
 	result = G2D_OK;
 done:
@@ -698,7 +704,7 @@ int32_t bsp_g3d_draw(ewokos_addr_t fb_phy, int32_t w, int32_t h,
 	if(g_progs[prog_handle].v2)
 		return bsp_g3d_draw_v2(prog_handle, fb_phy, w, h, stride, fmt,
 				mode, nverts, pos_phy, z_phy, z_stride, first_frame,
-				clear_rgba, unif, num_uniforms);
+				clear_rgba, unif, num_uniforms, ctex);
 	const m4_pgl_blob_t b = g_progs[prog_handle].b;
 	if(b.geom_kind == 0)
 		return bsp_g3d_draw_fs(&b, fb_phy, w, h, stride, fmt, mode,
@@ -715,15 +721,22 @@ int32_t bsp_g3d_draw(ewokos_addr_t fb_phy, int32_t w, int32_t h,
 	if(xk == M4_PGL_SHADER_XFORM_COLOR &&
 			rk == M4_PGL_SHADER_RASTER)
 		fused_kind = 1;
-	else if(xk == M4_PGL_SHADER_XFORM_TEXCOL &&
-			rk == M4_PGL_SHADER_RASTER_TEXCOL)
-		fused_kind = 2;
 	int use_depth = (rk != M4_PGL_SHADER_RASTER_TEXCOL);
 	int textured = (rk == M4_PGL_SHADER_RASTER_TEX ||
 			rk == M4_PGL_SHADER_RASTER_TEXCOL);
 	int instanced = (xk == M4_PGL_SHADER_XFORM_INST ||
 			xk == M4_PGL_SHADER_XFORM_INSTLIT);
 	int texcol = (xk == M4_PGL_SHADER_XFORM_TEXCOL);
+	/* Both the fused (AGX_SHADER_FUSED_TEXCOL) and the standalone
+	 * xform_texcol + raster_texcol vendored blobs render the ImGui HUD too
+	 * dark (framebuffer-verified: glyph text dim while opaque quads stay
+	 * bright).  Their precompiled blend/texture codegen diverges from the
+	 * live geom_raster_texcol source that the CPU interpreter runs
+	 * correctly.  Decline texcol on this backend so the engine latches the
+	 * CPU interpreter for colour-modulated textured (ImGui) draws; the
+	 * colour/lit/tex geometry kernels stay on the GPU. */
+	if(texcol)
+		return G2D_ERR_NOT_SUPPORTED;
 
 	if(use_depth && (z_phy == 0 || z_stride != stride))
 		return G2D_ERR_NOT_SUPPORTED;
