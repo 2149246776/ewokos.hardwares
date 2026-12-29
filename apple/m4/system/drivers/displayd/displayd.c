@@ -1212,13 +1212,8 @@ static int fb_hw_init(uint32_t w, uint32_t h, uint32_t dep) {
         return 0;
     int r = displayd_bringup();
     if (r < 0) {
-        printf("displayd: bringup failed %d (WD1 guard left armed)\n", r);
+        printf("displayd: bringup failed %d\n", r);
         return -1;
-    }
-    int fd = open("/tmp/display_ok", O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd >= 0) {
-        (void)write(fd, "1\n", 2);
-        close(fd);
     }
     rtkit_set_syslog_printing(0);
     kboot_set_quiet(1);

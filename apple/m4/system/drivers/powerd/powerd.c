@@ -7,7 +7,12 @@
  *   devcmd /dev/power0 shutdown -> SMC MBSE + SPMI PMU clean power-off
  *
  * The reboot path uses the same WD1 programming as the Linux apple_wdt
- * driver and loader guard: CUR=0, BITE=0, CTRL=RESET_EN, wait for reset.
+ * driver: CUR=0, BITE=0, CTRL=RESET_EN, wait for reset.
+ *
+ * The boot chain (m1n1/U-Boot) arms WD1 with a 60s reset window before
+ * EwokOS starts (measured: CTRL=RESET_EN, BITE=24MHz*60). powerd must keep
+ * it suppressed: ping once at startup and every second afterwards. If
+ * EwokOS ever wedges, the SoC resets into the default boot path.
  */
 #include <stdarg.h>
 #include <stdbool.h>
@@ -69,7 +74,7 @@ static char* power_help(void) {
 }
 
 static char* power_status(void) {
-    return dup_text("powerd: apple-m4 (no battery, wd1 guard/reboot, smc shutdown); "
+    return dup_text("powerd: apple-m4 (no battery, wd1 ping/reboot, smc shutdown); "
             "cmds: help status sensors reboot shutdown\n");
 }
 
@@ -293,10 +298,11 @@ static void power_pmu_prepare_shutdown(void) {
 }
 
 static volatile uint32_t* _wdt_regs;
+static volatile int _reboot_pending;
 
-/* Keep the loader's WD1 guard alive: if EwokOS ever wedges or a driver hangs,
- * powerd stops pinging and the SoC resets into the default EwokOS boot path. */
-static void power_wdt_guard_ping(void) {
+/* Keep the boot chain's WD1 guard suppressed (60s window, armed before the
+ * kernel starts). Ping immediately at startup, then every second. */
+static void power_wdt_ping(void) {
     if (_wdt_regs == NULL)
         return;
     _wdt_regs[WDT_CUR >> 2] = 0u;
@@ -312,32 +318,23 @@ static bool power_is_qemu_variant(void) {
     return pd == NULL || pd->fb.phy_base == 0;
 }
 
-static void power_wdt_guard_start(void) {
+static void power_wdt_map(void) {
     if (power_is_qemu_variant())
-        return; /* QEMU test variant: no WD1 guard armed */
+        return; /* QEMU test variant: no WD1 hardware */
     ewokos_addr_t r = syscall3(SYS_MEM_MAP, (ewokos_addr_t)POWER_WDT_VA,
             (ewokos_addr_t)APPLE_M4_WDT_PHYS,
             (ewokos_addr_t)APPLE_M4_WDT_SIZE);
     if (r != (ewokos_addr_t)POWER_WDT_VA)
         return;
     _wdt_regs = (volatile uint32_t*)(uintptr_t)POWER_WDT_VA;
-    slog("apple-m4 powerd: WD1 guard mapped, waiting for display ready\n");
+    power_wdt_ping();
 }
-
-static volatile int _reboot_pending;
 
 static int power_loop_step(vdevice_t* dev, void* p) {
     (void)dev; (void)p;
-    /* Only take over the loader's WD1 guard after displayd has actually
-     * completed bring-up. A black screen or a wedged displayd leaves the 77s
-     * loader guard armed so the machine resets and re-enters EwokOS. */
-    if (_reboot_pending) {
-        proc_block_timeout(0, 1000000);
-        return 0;
-    }
-    if (access("/tmp/display_ok", F_OK) == 0)
-        power_wdt_guard_ping();
-    proc_block_timeout(0, 1000000); /* 1s; WD1 guard window is 77s */
+    if (!_reboot_pending)
+        power_wdt_ping();
+    proc_block_timeout(0, 1000000); /* 1s; boot-chain WD1 window is 60s */
     return 0;
 }
 
@@ -408,8 +405,8 @@ static char* power_dev_cmd(vdevice_t* dev, int from_pid, int argc,
 int main(int argc, char** argv) {
     const char* mnt_point = argc > 1 ? argv[1] : "/dev/power0";
     vdevice_t dev;
-    slog("apple-m4 powerd: minimal daemon on %s (wd1 reboot)\n", mnt_point);
-    power_wdt_guard_start();
+    slog("apple-m4 powerd: minimal daemon on %s (wd1 ping/reboot)\n", mnt_point);
+    power_wdt_map();
     memset(&dev, 0, sizeof(dev));
     strcpy(dev.desc, "powerd");
     dev.read = power_read;

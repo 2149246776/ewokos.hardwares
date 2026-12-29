@@ -13,9 +13,10 @@
  *   - load KERNEL.BIN and INITRAMFS.IMG from the ESP (\EFI\EWOKOS\);
  *   - collect GOP framebuffer, UEFI memory map, device tree model and
  *     runtime services pointers into the bootinfo page;
- *   - ExitBootServices, then in jump_no_mmu disable MMU/caches, arm WD1
- *     (77s kernel guard) with physical addresses and jump to the kernel .init
- *     entry. WD1 is never touched while UEFI MMU page tables are active.
+ *   - ExitBootServices, then in jump_no_mmu disable MMU/caches and jump to
+ *     the kernel .init entry. The boot chain's WD1 guard (60s) is left
+ *     armed and powerd pings it; the loader itself only programs WD1 for
+ *     explicit fatal resets, never while UEFI MMU page tables are active.
  *
  * On any fatal EwokOS error it forces a hardware reset so the next boot
  * returns to the default EwokOS path.
@@ -33,9 +34,6 @@ _Static_assert(APPLE_M4_KERNEL_PHYS == 0x10011384000ULL,
 #endif
 
 #define WDT_BASE            0x3882b0000ULL
-#define WDT_REF_HZ          24000000ULL
-#define WDT_LOADER_S        60
-#define WDT_KERNEL_S        77
 
 #define KERNEL_CORE_LEN     (0x2000000ULL) /* 32MB core + pools estimate */
 #define KERNEL_MAX_SIZE     (16ULL * 1024 * 1024)
@@ -136,9 +134,9 @@ static void con_dec(uint64_t v) {
 /* ---- watchdog / reset guard ------------------------------------------ */
 /*
  * WD1 writes are only safe once our own MMU is off (U-Boot's UEFI page tables
- * do not have to map SoC MMIO such as 0x3882b0000). jump_no_mmu() and
- * no_mmu_force_reset() therefore program WD1 with physical addresses after
- * clearing SCTLR.M.
+ * do not have to map SoC MMIO such as 0x3882b0000). no_mmu_force_reset()
+ * therefore programs WD1 with physical addresses after clearing SCTLR.M.
+ * The boot chain's WD1 guard stays armed; powerd keeps it suppressed.
  */
 
 typedef struct {
@@ -170,7 +168,7 @@ static void __attribute__((noreturn)) no_mmu_force_reset(void) {
         "isb\n"
         "dsb sy\n"
         /* Decisive reset: non-zero BITE (2s) then RESET_EN, matching the
-         * working loader guard sequence (CTRL-first with BITE=0 can leave
+         * powerd reboot sequence (CTRL-first with BITE=0 can leave
          * WD1 idle and wedge the CPU in wfi). */
         "str wzr, [x2, #0x10]\n"
         "mov w0, #0x6c00\n"
@@ -813,31 +811,6 @@ static void cache_sync_icache(void) {
 }
 
 static void __attribute__((noreturn)) jump_no_mmu(uint64_t entry) {
-#ifndef APPLE_M4_QEMU_TEST
-    register uint64_t x1 __asm__("x1") = entry;
-    register uint64_t wdt __asm__("x2") = WDT_BASE;
-    register uint32_t bite __asm__("w3") =
-        (uint32_t)(WDT_REF_HZ * WDT_KERNEL_S);
-    register uint32_t ctrl __asm__("w4") = 4u; /* RESET_EN */
-    __asm__ volatile(
-        "msr daifset, #0xf\n"
-        "mrs x0, sctlr_el1\n"
-        "bic x0, x0, #1\n"
-        "bic x0, x0, #(1 << 2)\n"
-        "bic x0, x0, #(1 << 12)\n"
-        "msr sctlr_el1, x0\n"
-        "isb\n"
-        "dsb sy\n"
-        /* Arm WD1 with MMU/caches off (physical write, no mapping needed). */
-        "str wzr, [x2, #0x10]\n"
-        "str w3, [x2, #0x14]\n"
-        "dsb sy\n"
-        "str w4, [x2, #0x1c]\n"
-        "dsb sy\n"
-        "br x1\n"
-        :: "r"(x1), "r"(wdt), "r"(bite), "r"(ctrl)
-        : "x0", "memory");
-#else
     register uint64_t x1 __asm__("x1") = entry;
     __asm__ volatile(
         "msr daifset, #0xf\n"
@@ -850,7 +823,6 @@ static void __attribute__((noreturn)) jump_no_mmu(uint64_t entry) {
         "dsb sy\n"
         "br x1\n"
         :: "r"(x1) : "x0", "memory");
-#endif
     for (;;) __asm__ volatile("wfi");
 }
 
@@ -906,11 +878,6 @@ uint64_t efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable) {
     con_puts(" bytes @");
     con_hex(APPLE_M4_KERNEL_PHYS);
     con_puts("\n");
-    {
-        char tmp[24]; int ti = 23; tmp[ti] = 0; uint64_t v = ksize;
-        if (v == 0) tmp[--ti] = '0';
-        while (v && ti > 0) { tmp[--ti] = (char)('0' + v % 10); v /= 10; }
-    }
 
     /* Initramfs into a 16K-aligned UEFI allocation. */
     uint64_t rsize = 0;
@@ -1021,18 +988,6 @@ uint64_t efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable) {
 
     /* Log everything that needs UEFI services BEFORE the final memory map
      * query, so the map key stays valid for the first ExitBootServices call. */
-    {
-        uint32_t count = (uint32_t)(g_memmap_size / g_memmap_dsize);
-        int shown = 0;
-        for (uint32_t i = 0; i < count && shown < 12; i++) {
-            EFI_MEMORY_DESCRIPTOR* d =
-                (EFI_MEMORY_DESCRIPTOR*)((uint8_t*)g_memmap +
-                                         i * g_memmap_dsize);
-            if (d->Type != 5 && d->Type != 6)
-                continue;
-            shown++;
-        }
-    }
     con_puts("[am4] EBS -> kernel\n");
     /* No more UEFI BootServices calls that may allocate memory after the
      * final GetMemoryMap. */
