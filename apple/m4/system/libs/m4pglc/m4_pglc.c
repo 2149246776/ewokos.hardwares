@@ -494,6 +494,7 @@ static void m4_v2_fill_kernel(m4_pgl_kernel2_t *k, const struct m4_real_stage *r
 static uint32_t m4_serialize_v2(const struct m4_real_stage *x,
 				const struct m4_real_stage *r,
 				const struct pglc_blob_opts *opts,
+				uint32_t reserved,
 				void *out, uint32_t cap)
 {
 	uint32_t nk = x ? 2u : 1u;
@@ -514,6 +515,7 @@ static uint32_t m4_serialize_v2(const struct m4_real_stage *x,
 	b.hdr.geom_kind = opts->geom_kind;
 	b.hdr.geom_tpw = opts->geom_tpw;
 	b.nkernels = nk;
+	b.reserved = reserved;
 	if (x) {
 		b.vout_stride = opts->vout_stride;
 		b.attr_stride = opts->attr_stride;
@@ -565,7 +567,7 @@ uint32_t pglc_program_serialize(const struct pglc_program *main_prog,
 			/* real compute program (Vulkan CL route): v2, one kernel */
 			return m4_serialize_v2(NULL,
 				(const struct m4_real_stage *)cs->backend,
-				opts, out, cap);
+				opts, 0xffffffffu, out, cap);
 		}
 		if (cs->code_words != 1)
 			return 0;
@@ -591,7 +593,8 @@ uint32_t pglc_program_serialize(const struct pglc_program *main_prog,
 		memcpy(out, &b, sizeof(b));
 		return total;
 	}
-	if (opts->geom_kind == 5) {
+	if (opts->geom_kind == 5 || opts->geom_kind == 6 ||
+	    opts->geom_kind == 7) {
 		/* Vulkan user-shader geom pair: BOTH stages must be real
 		 * compiles (the fixed lookup kernels cannot express the
 		 * per-pipeline varying layout). */
@@ -608,25 +611,55 @@ uint32_t pglc_program_serialize(const struct pglc_program *main_prog,
 		if (opts->vout_stride < 8u || opts->vout_stride > 32u ||
 		    opts->attr_stride == 0 || opts->attr_stride > 64u)
 			return 0;
-		/* xform is 8x8x1 in both raster shapes; raster is either the
-		 * lane-per-triangle 16x16 (tpw 256) or the cooperative 8x8
-		 * one-workgroup-per-triangle (tpw 0) shape. */
+		/* xform is 8x8x1 in every raster shape. */
 		if (x->sh.profile.local_size[0] != 8 ||
 		    x->sh.profile.local_size[1] != 8 ||
 		    x->sh.profile.local_size[2] != 1)
 			return 0;
-		if (!((opts->geom_tpw == 256u &&
-		       r->sh.profile.local_size[0] == 16 &&
-		       r->sh.profile.local_size[1] == 16 &&
-		       r->sh.profile.local_size[2] == 1) ||
-		      (opts->geom_tpw == 0u &&
-		       r->sh.profile.local_size[0] == 8 &&
-		       r->sh.profile.local_size[1] == 8 &&
-		       r->sh.profile.local_size[2] == 1)))
-			return 0;
+		uint32_t reserved = 0xffffffffu;
+		if (opts->geom_kind == 5) {
+			/* kind 5: raster is either the lane-per-triangle 16x16
+			 * (tpw 256) or the cooperative 8x8 (tpw 0) shape. */
+			if (!((opts->geom_tpw == 256u &&
+			       r->sh.profile.local_size[0] == 16 &&
+			       r->sh.profile.local_size[1] == 16 &&
+			       r->sh.profile.local_size[2] == 1) ||
+			      (opts->geom_tpw == 0u &&
+			       r->sh.profile.local_size[0] == 8 &&
+			       r->sh.profile.local_size[1] == 8 &&
+			       r->sh.profile.local_size[2] == 1)))
+				return 0;
+		} else if (opts->geom_kind == 6) {
+			/* kind 6 (ordered depth/colour passes): raster is the
+			 * 16x16 lane-per-triangle shape (tpw 256); record the
+			 * dword offset of its uPass uniform so the daemon can
+			 * patch the per-pass selector. */
+			if (opts->geom_tpw != 256u ||
+			    r->sh.profile.local_size[0] != 16 ||
+			    r->sh.profile.local_size[1] != 16 ||
+			    r->sh.profile.local_size[2] != 1)
+				return 0;
+			for (uint32_t i = 0; i < r->sh.num_uniforms; i++) {
+				if (strcmp(r->sh.uniforms[i].name, "uPass") == 0) {
+					reserved = r->sh.uniforms[i].dword_offset;
+					break;
+				}
+			}
+			if (reserved >= r->sh.uniform_blob_dwords)
+				return 0;
+		} else {
+			/* kind 7 (pixel-ordered): raster is 16x16 with one lane
+			 * per pixel; geom_tpw 0 makes the daemon launch the
+			 * pixel grid. */
+			if (opts->geom_tpw != 0u ||
+			    r->sh.profile.local_size[0] != 16 ||
+			    r->sh.profile.local_size[1] != 16 ||
+			    r->sh.profile.local_size[2] != 1)
+				return 0;
+		}
 		if (!m4_v2_ssbo_set(x, 2) || !m4_v2_ssbo_set(r, 3))
 			return 0;
-		return m4_serialize_v2(x, r, opts, out, cap);
+		return m4_serialize_v2(x, r, opts, reserved, out, cap);
 	}
 	if (!xform_prog || opts->geom_kind > 4)
 		return 0;

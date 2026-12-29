@@ -643,7 +643,7 @@ static int32_t bsp_g3d_draw_v2(int32_t prog_handle, ewokos_addr_t fb_phy,
 		}
 	}
 
-	struct agx_kjob jobs[2];
+	struct agx_kjob jobs[3];
 	memset(jobs, 0, sizeof(jobs));
 	uint32_t lanes = b->kern[0].local[0] * b->kern[0].local[1] *
 			b->kern[0].local[2];
@@ -656,12 +656,35 @@ static int32_t bsp_g3d_draw_v2(int32_t prog_handle, ewokos_addr_t fb_phy,
 	jobs[0].res_va[0] = vout_va;
 	jobs[0].res_va[1] = attr_va;
 	uint32_t ntris = nverts / 3u;
-	uint32_t tpw = b->hdr.geom_tpw ? b->hdr.geom_tpw : 1u;
+	uint32_t kind = b->hdr.geom_kind;
 	jobs[1].shader_id = p->sid[1];
-	jobs[1].gx = (ntris + tpw - 1u) / tpw;
-	jobs[1].gy = 1;
+	if(kind == 7u) {
+		/* pixel-ordered: one lane per pixel, grid over the target */
+		jobs[1].gx = ((uint32_t)w + 15u) / 16u;
+		jobs[1].gy = ((uint32_t)h + 15u) / 16u;
+	} else {
+		uint32_t tpw = b->hdr.geom_tpw ? b->hdr.geom_tpw : 1u;
+		jobs[1].gx = (ntris + tpw - 1u) / tpw;
+		jobs[1].gy = 1;
+	}
 	jobs[1].gz = 1;
-	jobs[1].params = (const uint32_t *)unif + split;
+	/* kind 6: one raster kernel, dispatched twice with the daemon-patched
+	   uPass uniform (0 = depth prepass, 1 = colour pass). */
+	uint32_t p0[64], p1[64];
+	const uint32_t *rparams = (const uint32_t *)unif + split;
+	if(kind == 6u) {
+		if(runif == 0 || b->reserved >= runif)
+			goto done;
+		memset(p0, 0, sizeof(p0));
+		memset(p1, 0, sizeof(p1));
+		memcpy(p0, rparams, (size_t)runif * 4u);
+		memcpy(p1, rparams, (size_t)runif * 4u);
+		p0[b->reserved] = 0u;
+		p1[b->reserved] = 1u;
+		jobs[1].params = p0;
+	} else {
+		jobs[1].params = rparams;
+	}
 	jobs[1].params_size = runif * 4u;
 	jobs[1].res_va[0] = fb_va;
 	jobs[1].res_va[1] = vout_va;
@@ -671,7 +694,13 @@ static int32_t bsp_g3d_draw_v2(int32_t prog_handle, ewokos_addr_t fb_phy,
 		if(rb >= 4u)
 			jobs[1].res_va[rb] = tex_va[rb - 4u];
 	}
-	int rc = agx_dispatch_kllm(jobs, 2);
+	uint32_t njobs = 2;
+	if(kind == 6u) {
+		jobs[2] = jobs[1];
+		jobs[2].params = p1;
+		njobs = 3;
+	}
+	int rc = agx_dispatch_kllm(jobs, njobs);
 	if(rc != AGX_OK) {
 		klog("m4 g3d: v2 batch fail n=%u rc=%d\n", nverts, rc);
 		result = g3d_result(rc);
