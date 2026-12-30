@@ -31,6 +31,7 @@
 static pthread_mutex_t cmd_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t worker_tid;
 static int init_error;
+static int brought_up;
 static int pending_cmd;
 static char cmd_ssid[33];
 static char cmd_pass[65];
@@ -396,6 +397,8 @@ static char* net_dev_cmd(vdevice_t* dev, int from_pid, int argc, char** argv,
 }
 
 static int wlan_bringup(void) {
+    if (brought_up)
+        return 0;
     if (init_error)
         return init_error;
     pthread_mutex_init(&cmd_mutex, NULL);
@@ -405,6 +408,7 @@ static int wlan_bringup(void) {
         brcm_log("wland: init failed %d\n", ret);
         return ret;
     }
+    brought_up = 1;
     return 0;
 }
 

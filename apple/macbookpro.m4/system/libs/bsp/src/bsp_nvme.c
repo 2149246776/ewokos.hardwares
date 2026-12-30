@@ -13,6 +13,7 @@
 #include <ewoksys/klog.h>
 #include <ewoksys/dma.h>
 #include <ewoksys/kernel_tic.h>
+#include <ewoksys/sys.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -83,11 +84,16 @@
 
 #define NVME_ADMIN_DEPTH 64u
 #define NVME_IO_DEPTH    64u
-#define NVME_CHUNK       (128u * 1024u)
+#define NVME_BOUNCE_MAX  (1024u * 1024u)
+#define NVME_BOUNCE_SLOTS 4u
+#define NVME_CHUNK_MIN   (128u * 1024u)
 #define NVME_PAGE        4096u
-/* PRP list area is 0x4000 bytes = 2048 entries; with PRP1 that covers
- * 2049 host pages in one command (4 KiB host page size, CC.MPS = 0). */
-#define NVME_PRP_ENTRIES (0x4000u / sizeof(u64))
+/* Single IO queue depth 64 shared with admin; pipeline up to 16 zero-copy
+ * commands at a time.  Each command gets its own 2 KiB PRP-list slice
+ * (256 entries = 257 pages, above MDTS's 1 MiB = 256 pages). */
+#define NVME_PIPE_DEPTH  16u
+#define NVME_PRP_STRIDE  2048u
+#define NVME_PRP_ENTRIES (NVME_PRP_STRIDE / sizeof(u64))
 #define NVME_PRP_MAX_PAGES (NVME_PRP_ENTRIES + 1u)
 
 #define NVME_ADMIN_CREATE_SQ 0x01u
@@ -174,8 +180,12 @@ static nvmmu_tcb_t* _itcb;
 static u64 _asq_phys, _acq_phys, _iosq_phys, _iocq_phys;
 static u64 _atcb_phys, _itcb_phys;
 
-static u8* _bounce;
-static u64 _bounce_phys;
+static u8* _bounce[NVME_BOUNCE_SLOTS];
+static u64 _bounce_phys[NVME_BOUNCE_SLOTS];
+static u32 _bounce_slots;
+static u32 _chunk_bytes;
+static u8* _abounce;
+static u64 _abounce_phys;
 static u8* _prp_list;
 static u64 _prp_list_phys;
 
@@ -358,8 +368,11 @@ static int nvme_submit(bool admin, nvme_sqe_t* sqe, u32* result) {
         /* CQ entries are written by ANS DMA; order all loads after dsb. */
         __asm__ volatile("dsb sy" ::: "memory");
         nvme_cqe_t* cqe = &cqes[*headp];
-        if ((cqe->status & NVME_CQE_PHASE) == *phasep) {
-            u16 st = (cqe->status & NVME_CQE_STATUS_MASK) >> 1;
+        u16 raw_status = *(volatile u16*)&cqe->status;
+        if ((raw_status & NVME_CQE_PHASE) == *phasep) {
+            /* Order the remaining CQE fields after the phase observation. */
+            __asm__ volatile("dmb ishld" ::: "memory");
+            u16 st = (raw_status & NVME_CQE_STATUS_MASK) >> 1;
             u64 res = cqe->result;
             u16 cid = cqe->cid;
             nwr32(NVMMU_TCB_INVAL, cid);
@@ -418,18 +431,18 @@ static int nvme_submit(bool admin, nvme_sqe_t* sqe, u32* result) {
 }
 
 static int nvme_identify(u32 nsid, u32 cns, u8* out, u32 len) {
-    memset(_bounce, 0, NVME_PAGE);
+    memset(_abounce, 0, NVME_PAGE);
     nvme_sqe_t sqe;
     memset(&sqe, 0, sizeof(sqe));
     sqe.opcode = NVME_ADMIN_IDENTIFY;
     sqe.nsid = nsid;
-    sqe.prp1 = _bounce_phys;
+    sqe.prp1 = _abounce_phys;
     sqe.cdw10 = cns;
     if (nvme_submit(true, &sqe, NULL) != 0)
         return -1;
     if (len > NVME_PAGE)
         len = NVME_PAGE;
-    memcpy(out, _bounce, len);
+    memcpy(out, _abounce, len);
     return 0;
 }
 
@@ -499,10 +512,41 @@ static int nvme_dma_setup(void) {
     _iocq = m4_dma_alloc(16u * NVME_IO_DEPTH, &_iocq_phys);
     _atcb = m4_dma_alloc(sizeof(nvmmu_tcb_t) * NVME_IO_DEPTH, &_atcb_phys);
     _itcb = m4_dma_alloc(sizeof(nvmmu_tcb_t) * NVME_IO_DEPTH, &_itcb_phys);
-    _bounce = m4_dma_alloc(NVME_CHUNK, &_bounce_phys);
-    _prp_list = m4_dma_alloc(0x4000u, &_prp_list_phys);
+    _abounce = m4_dma_alloc(NVME_PAGE, &_abounce_phys);
+    {
+        static const u32 sizes[] = {
+            NVME_BOUNCE_MAX, 512u * 1024u, NVME_CHUNK_MIN
+        };
+        for (u32 i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+            u32 got = 0;
+            for (u32 s = 0; s < NVME_BOUNCE_SLOTS; s++) {
+                ewokos_addr_t va = dma_alloc_cached(sizes[i]);
+                if (!va)
+                    break;
+                u64 pa = dma_phy_addr(va);
+                if (!pa) {
+                    dma_free(va);
+                    break;
+                }
+                _bounce[s] = (u8*)(uintptr_t)va;
+                _bounce_phys[s] = pa;
+                got++;
+            }
+            if (got == NVME_BOUNCE_SLOTS) {
+                _chunk_bytes = sizes[i];
+                _bounce_slots = got;
+                break;
+            }
+            for (u32 s = 0; s < got; s++) {
+                dma_free((ewokos_addr_t)(uintptr_t)_bounce[s]);
+                _bounce[s] = NULL;
+                _bounce_phys[s] = 0;
+            }
+        }
+    }
+    _prp_list = m4_dma_alloc(NVME_PRP_STRIDE * NVME_PIPE_DEPTH, &_prp_list_phys);
     if (!_asq || !_acq || !_iosq || !_iocq || !_atcb || !_itcb ||
-            !_bounce || !_prp_list)
+            _bounce_slots == 0 || !_abounce || !_prp_list)
         return -1;
     _acq_head = 0;
     _acq_phase = 1;
@@ -591,8 +635,8 @@ int bsp_nvme_init(void) {
     }
     nvme_power_init(id);
     _mdts_pages = id[77];
-    if (_mdts_pages == 0) /* unreported: fall back to the proven chunk */
-        _mdts_pages = NVME_CHUNK / NVME_PAGE;
+    if (_mdts_pages == 0) /* unreported: use the allocated bounce chunk */
+        _mdts_pages = (_chunk_bytes ? _chunk_bytes : NVME_CHUNK_MIN) / NVME_PAGE;
     if (nvme_identify(1, NVME_IDENTIFY_NS, id, sizeof(id)) != 0) {
         _last_stage = 10;
         goto fail;
@@ -678,10 +722,10 @@ static void nvme_power_init(const u8* id) {
             APST_DISABLED : APST_SET_FAILED;
     _failed = saved_failed;
 
-    memset(_bounce, 0, NVME_PAGE);
+    memset(_abounce, 0, NVME_PAGE);
     memset(&sqe, 0, sizeof(sqe));
     sqe.opcode = NVME_ADMIN_GET_FEATURES;
-    sqe.prp1 = _bounce_phys;
+    sqe.prp1 = _abounce_phys;
     sqe.cdw10 = NVME_FEAT_APST;
     uint32_t feat = 0;
     if (nvme_submit(true, &sqe, &feat) == 0) {
@@ -698,18 +742,18 @@ static void nvme_power_init(const u8* id) {
 static int nvme_smart_log(u8* out) {
     if (!_opened || out == NULL)
         return -1;
-    memset(_bounce, 0, NVME_PAGE);
+    memset(_abounce, 0, NVME_PAGE);
     int saved_failed = _failed;
     nvme_sqe_t sqe;
     memset(&sqe, 0, sizeof(sqe));
     sqe.opcode = NVME_ADMIN_GET_LOG_PAGE;
     sqe.nsid = 0xffffffffu;
-    sqe.prp1 = _bounce_phys;
+    sqe.prp1 = _abounce_phys;
     sqe.cdw10 = (127u << 16) | NVME_LOG_SMART; /* 128 dwords = 512 bytes */
     int rc = nvme_submit(true, &sqe, NULL);
     _failed = saved_failed;
     if (rc == 0)
-        memcpy(out, _bounce, 512);
+        memcpy(out, _abounce, 512);
     return rc;
 }
 
@@ -839,47 +883,74 @@ static int nvme_recover(void) {
     return 0;
 }
 
+static int nvme_submit_pipe(nvme_sqe_t* sqes, u32 n);
+static int nvme_make_rw_cmd(nvme_sqe_t* sqe, u64 lba, uint64_t buf_phys,
+        u32 blocks, bool write, u32 slot);
+
 static int nvme_rw(u64 lba, void* buf, u32 count, bool write) {
-    if (!_opened || buf == NULL || count == 0)
+    if (!_opened || buf == NULL || count == 0 || _block_size == 0 ||
+            _bounce_slots == 0)
         return -1;
-    u32 max_blocks = NVME_CHUNK / _block_size;
+    u32 chunk = _chunk_bytes ? _chunk_bytes : NVME_CHUNK_MIN;
+    u32 max_blocks = chunk / _block_size;
+    u32 mdts_pages = _mdts_pages ? _mdts_pages : chunk / NVME_PAGE;
+    u32 mdts_blocks = (mdts_pages * NVME_PAGE) / _block_size;
+    if (max_blocks > mdts_blocks)
+        max_blocks = mdts_blocks;
+    if (max_blocks == 0)
+        max_blocks = 1;
     u8* p = (u8*)buf;
     u32 done = 0;
+    u32 submitted = 0;
     while (done < count) {
-        u32 n = count - done;
-        if (n > max_blocks)
-            n = max_blocks;
-        u32 bytes = n * _block_size;
-        if (write)
-            memcpy(_bounce, p, bytes);
-        u64 prp1 = _bounce_phys;
-        u64 prp2 = 0;
-        u32 pages = (bytes + NVME_PAGE - 1u) / NVME_PAGE;
-        if (pages == 2) {
-            prp2 = _bounce_phys + NVME_PAGE;
-        } else if (pages > 2) {
-            prp2 = _prp_list_phys;
-            u64* list = (u64*)_prp_list;
-            for (u32 i = 1; i < pages; i++)
-                list[i - 1] = _bounce_phys + (u64)i * NVME_PAGE;
-            __asm__ volatile("dsb sy" ::: "memory");
+        nvme_sqe_t batch[NVME_BOUNCE_SLOTS];
+        u32 offs[NVME_BOUNCE_SLOTS];
+        u32 lens[NVME_BOUNCE_SLOTS];
+        u32 nb = 0;
+        u32 batch_blocks = 0;
+        u32 rel = 0;
+        u64 batch_lba = lba;
+        u8* bp = p;
+        while (nb < _bounce_slots && done < count) {
+            u32 n = count - done;
+            if (n > max_blocks)
+                n = max_blocks;
+            u32 bytes = n * _block_size;
+            if (nvme_make_rw_cmd(&batch[nb], batch_lba, _bounce_phys[nb],
+                    n, write, nb) != 0)
+                return submitted > 0 ? (int32_t)submitted : -1;
+            offs[nb] = rel;
+            lens[nb] = bytes;
+            batch_lba += n;
+            rel += bytes;
+            batch_blocks += n;
+            nb++;
+            done += n;
         }
-        nvme_sqe_t sqe;
-        memset(&sqe, 0, sizeof(sqe));
-        sqe.opcode = write ? NVME_NVM_WRITE : NVME_NVM_READ;
-        sqe.nsid = 1;
-        sqe.prp1 = prp1;
-        sqe.prp2 = prp2;
-        sqe.cdw10 = (u32)lba;
-        sqe.cdw11 = (u32)(lba >> 32);
-        sqe.cdw12 = (n - 1u) & 0xffffu;
-        if (nvme_submit(false, &sqe, NULL) != 0)
-            return done > 0 ? (int32_t)done : -1;
-        if (!write)
-            memcpy(p, _bounce, bytes);
-        p += bytes;
-        lba += n;
-        done += n;
+        if (nb == 0)
+            break;
+        if (write) {
+            for (u32 i = 0; i < nb; i++) {
+                memcpy(_bounce[i], bp + offs[i], lens[i]);
+                sys_cache_op(_bounce[i], lens[i], SYS_CACHE_OP_CLEAN);
+            }
+        } else {
+            /* Drop stale/clean lines so the device fills DRAM, then the
+             * CPU copy below fetches fresh lines from the cached window. */
+            for (u32 i = 0; i < nb; i++)
+                sys_cache_op(_bounce[i], lens[i], SYS_CACHE_OP_CLEAN_INVAL);
+        }
+        if (nvme_submit_pipe(batch, nb) != 0)
+            return submitted > 0 ? (int32_t)submitted : -1;
+        if (!write) {
+            for (u32 i = 0; i < nb; i++) {
+                sys_cache_op(_bounce[i], lens[i], SYS_CACHE_OP_INVAL);
+                memcpy(bp + offs[i], _bounce[i], lens[i]);
+            }
+        }
+        lba += batch_blocks;
+        p = bp + rel;
+        submitted = done;
     }
     return (int32_t)done;
 }
@@ -924,6 +995,163 @@ int32_t bsp_nvme_flush(void) {
     pthread_mutex_unlock(&_lock);
     return r;
 }
+/* Wait for n IO-queue completions, draining CQ entries in completion order. */
+static int nvme_wait_io_cq(u32 n) {
+    if (_failed)
+        return -1;
+    u32 got = 0;
+    int err = 0;
+    u64 start = kernel_tic_ms(0);
+    uint64_t spin_ns0 = 0;
+    bool spin_done = (kernel_tic_nsec(&spin_ns0) != 0);
+    u32 spins = 0;
+    for (;;) {
+        while (got < n) {
+            __asm__ volatile("dsb sy" ::: "memory");
+            nvme_cqe_t* cqe = &_iocq[_iocq_head];
+            u16 raw_status = *(volatile u16*)&cqe->status;
+            if ((raw_status & NVME_CQE_PHASE) != _iocq_phase)
+                break;
+            /* Do not let cid/status loads float above the phase check. */
+            __asm__ volatile("dmb ishld" ::: "memory");
+            u16 st = (raw_status & NVME_CQE_STATUS_MASK) >> 1;
+            u16 cid = cqe->cid;
+            nwr32(NVMMU_TCB_INVAL, cid);
+            for (int k = 0; k < 100; k++) {
+                u32 sts = nrd32(NVMMU_TCB_STAT + (cid / 4u) * 4u);
+                if (((sts >> ((cid % 4u) * 5u)) & 0xfu) == 0)
+                    break;
+                usleep(1);
+            }
+            u32 h = (u32)_iocq_head + 1u;
+            if (h >= NVME_IO_DEPTH) {
+                h = 0;
+                _iocq_phase ^= 1u;
+            }
+            _iocq_head = (u16)h;
+            nvme_ring_cq(false, (u16)h);
+            if (st != 0) {
+                klog("nvme: pipe cid=%u status=0x%x\n", (unsigned)cid, st);
+                err = 1;
+            }
+            got++;
+        }
+        if (got >= n) {
+            if (err)
+                _failed = 1;
+            return err ? -1 : 0;
+        }
+        if (!spin_done) {
+            if ((++spins & 0x3fu) == 0) {
+                uint64_t now;
+                if (kernel_tic_nsec(&now) != 0 ||
+                        now - spin_ns0 >= (uint64_t)NVME_POLL_SPIN_US * 1000ULL)
+                    spin_done = true;
+            }
+            if (!spin_done)
+                continue;
+        }
+        nvme_poll_rtkit();
+        u32 cc = rd32(NVME_REG_CC);
+        if ((cc & NVME_CC_ENABLE) == 0) {
+            _last_cc = cc;
+            _last_csts = rd32(NVME_REG_CSTS);
+            return -1;
+        }
+        if (kernel_tic_ms(0) - start > NVME_POLL_TIMEOUT_MS) {
+            klog("nvme: pipe timeout done=%u/%u CC=0x%08x CSTS=0x%08x\n",
+                    (unsigned)got, (unsigned)n, rd32(NVME_REG_CC),
+                    rd32(NVME_REG_CSTS));
+            _failed = 1;
+            return -1;
+        }
+        usleep(500);
+    }
+}
+
+/* Submit up to NVME_PIPE_DEPTH IO commands: tags 0..n-1, one doorbell write
+ * per tag, then collect all completions. */
+static int nvme_submit_pipe(nvme_sqe_t* sqes, u32 n) {
+    if (_failed)
+        return -1;
+    if (n == 0)
+        return 0;
+    if (n > NVME_PIPE_DEPTH)
+        return -1;
+    for (u32 i = 0; i < n; i++) {
+        nvme_sqe_t* sqe = &sqes[i];
+        u32 tag = i;
+        sqe->cid = (u16)tag;
+        nvmmu_tcb_t* tcb = &_itcb[tag];
+        memset(tcb, 0, sizeof(*tcb));
+        tcb->command_id = (u8)tag;
+        tcb->length = sqe->cdw12;
+        tcb->prp1 = sqe->prp1;
+        tcb->prp2 = sqe->prp2;
+        if (sqe->prp1 == 0)
+            tcb->dma_flags = 0;
+        else if (sqe->opcode & 1u)
+            tcb->dma_flags = 2;
+        else
+            tcb->dma_flags = 1;
+        memcpy(&_iosq[tag], sqe, sizeof(*sqe));
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+    nvme_poll_rtkit();
+    for (u32 i = 0; i < n; i++)
+        nvme_ring_sq(false, i);
+    nvme_poll_rtkit();
+    return nvme_wait_io_cq(n);
+}
+
+static u32 nvme_phys_max_blocks(void) {
+    if (_block_size == 0)
+        return 0;
+    u32 mdts_pages = _mdts_pages;
+    if (mdts_pages == 0)
+        mdts_pages = (_chunk_bytes ? _chunk_bytes / NVME_PAGE :
+                NVME_CHUNK_MIN / NVME_PAGE);
+    u32 max_blocks = (mdts_pages * NVME_PAGE) / _block_size;
+    u32 prp_limit = ((NVME_PRP_ENTRIES + 1u) * NVME_PAGE) / _block_size;
+    if (max_blocks == 0 || max_blocks > prp_limit)
+        max_blocks = prp_limit;
+    if (max_blocks == 0)
+        max_blocks = 1;
+    if (max_blocks > 65536u)
+        max_blocks = 65536u;
+    return max_blocks;
+}
+
+static int nvme_make_rw_cmd(nvme_sqe_t* sqe, u64 lba, uint64_t buf_phys,
+        u32 blocks, bool write, u32 slot) {
+    if (blocks == 0 || blocks > 65536u || slot >= NVME_PIPE_DEPTH)
+        return -1;
+    u32 bytes = blocks * _block_size;
+    u32 pages = (bytes + NVME_PAGE - 1u) / NVME_PAGE;
+    if (pages == 0 || pages > NVME_PRP_MAX_PAGES)
+        return -1;
+    u64 prp2 = 0;
+    if (pages == 2) {
+        prp2 = buf_phys + NVME_PAGE;
+    } else if (pages > 2) {
+        if ((pages - 1u) > NVME_PRP_ENTRIES)
+            return -1;
+        u64* list = (u64*)(void*)(_prp_list + (size_t)slot * NVME_PRP_STRIDE);
+        for (u32 i = 1; i < pages; i++)
+            list[i - 1] = buf_phys + (u64)i * NVME_PAGE;
+        prp2 = _prp_list_phys + (u64)slot * NVME_PRP_STRIDE;
+    }
+    memset(sqe, 0, sizeof(*sqe));
+    sqe->opcode = write ? NVME_NVM_WRITE : NVME_NVM_READ;
+    sqe->nsid = 1;
+    sqe->prp1 = buf_phys;
+    sqe->prp2 = prp2;
+    sqe->cdw10 = (u32)lba;
+    sqe->cdw11 = (u32)(lba >> 32);
+    sqe->cdw12 = (blocks - 1u) & 0xffffu;
+    return 0;
+}
+
 /*
  * Zero-copy block I/O: MPU/DMA directly from/to a caller-provided,
  * physically contiguous buffer.  Caller owns cache-coherency maintenance on
@@ -936,54 +1164,30 @@ static int nvme_rw_phys(u64 lba, uint64_t buf_phys, u32 count, bool write) {
         return -1;
     if (lba > _block_count || (u64)count > _block_count - lba)
         return -1;
-    if (_block_size == 0)
-        return -1;
-    /* Each command must fit MDTS and a single un-chained PRP list page
-     * (PRP1 + 512 list entries); larger runs are split like nvme_rw(). */
-    u32 max_blocks = (_mdts_pages * NVME_PAGE) / _block_size;
-    u32 prp_limit = ((NVME_PAGE / sizeof(u64) + 1u) * NVME_PAGE) / _block_size;
-    if (max_blocks == 0 || max_blocks > prp_limit)
-        max_blocks = prp_limit;
+    u32 max_blocks = nvme_phys_max_blocks();
     if (max_blocks == 0)
         return -1;
-    if (max_blocks > 65536u)
-        max_blocks = 65536u;
     u32 done = 0;
+    u32 submitted = 0;
     while (done < count) {
-        u32 n = count - done;
-        if (n > max_blocks)
-            n = max_blocks;
-        u32 bytes = n * _block_size;
-        u32 pages = (bytes + NVME_PAGE - 1u) / NVME_PAGE;
-        if (pages == 0 || pages > NVME_PRP_MAX_PAGES)
-            return -1;
-        u64 prp1 = buf_phys;
-        u64 prp2 = 0;
-        if (pages == 2) {
-            prp2 = buf_phys + NVME_PAGE;
-        } else if (pages > 2) {
-            if ((pages - 1u) > NVME_PRP_ENTRIES)
-                return -1;
-            prp2 = _prp_list_phys;
-            u64* list = (u64*)_prp_list;
-            for (u32 i = 1; i < pages; i++)
-                list[i - 1] = buf_phys + (u64)i * NVME_PAGE;
-            __asm__ volatile("dsb sy" ::: "memory");
+        nvme_sqe_t batch[NVME_PIPE_DEPTH];
+        u32 nb = 0;
+        while (nb < NVME_PIPE_DEPTH && done < count) {
+            u32 n = count - done;
+            if (n > max_blocks)
+                n = max_blocks;
+            if (nvme_make_rw_cmd(&batch[nb], lba, buf_phys, n, write, nb) != 0)
+                return submitted > 0 ? (int32_t)submitted : -1;
+            lba += n;
+            buf_phys += (u64)n * _block_size;
+            done += n;
+            nb++;
         }
-        nvme_sqe_t sqe;
-        memset(&sqe, 0, sizeof(sqe));
-        sqe.opcode = write ? NVME_NVM_WRITE : NVME_NVM_READ;
-        sqe.nsid = 1;
-        sqe.prp1 = prp1;
-        sqe.prp2 = prp2;
-        sqe.cdw10 = (u32)lba;
-        sqe.cdw11 = (u32)(lba >> 32);
-        sqe.cdw12 = (n - 1u) & 0xffffu;
-        if (nvme_submit(false, &sqe, NULL) != 0)
-            return done > 0 ? (int32_t)done : -1;
-        lba += n;
-        buf_phys += (u64)bytes;
-        done += n;
+        if (nb == 0)
+            break;
+        if (nvme_submit_pipe(batch, nb) != 0)
+            return submitted > 0 ? (int32_t)submitted : -1;
+        submitted = done;
     }
     return (int32_t)done;
 }
@@ -1021,29 +1225,62 @@ int32_t bsp_nvme_read_sg(const bsp_nvme_sg_t* segs, uint32_t nseg) {
         return -1;
     }
     uint64_t total = 0;
-    int32_t rc = 0;
     for (uint32_t i = 0; i < nseg; i++) {
         if (segs[i].bytes == 0 || segs[i].buf_phys == 0 ||
                 (segs[i].buf_phys & (NVME_PAGE - 1u)) != 0 ||
                 (segs[i].bytes % _block_size) != 0) {
-            rc = -1;
-            break;
+            pthread_mutex_unlock(&_lock);
+            return -1;
         }
         uint64_t blocks = segs[i].bytes / _block_size;
         if (blocks > 0xffffffffULL ||
                 segs[i].start_lba > _block_count ||
                 blocks > _block_count - segs[i].start_lba ||
                 total > 0x7fffffffULL - segs[i].bytes) {
-            rc = -1;
-            break;
-        }
-        int32_t got = nvme_rw_phys(segs[i].start_lba, segs[i].buf_phys,
-                (uint32_t)blocks, false);
-        if (got != (int32_t)blocks) {
-            rc = -1;
-            break;
+            pthread_mutex_unlock(&_lock);
+            return -1;
         }
         total += segs[i].bytes;
+    }
+    u32 max_blocks = nvme_phys_max_blocks();
+    if (max_blocks == 0) {
+        pthread_mutex_unlock(&_lock);
+        return -1;
+    }
+    uint32_t segi = 0;
+    u64 cur_lba = segs[0].start_lba;
+    u64 cur_phys = segs[0].buf_phys;
+    u64 cur_blocks = segs[0].bytes / _block_size;
+    int rc = 0;
+    while (segi < nseg) {
+        nvme_sqe_t batch[NVME_PIPE_DEPTH];
+        u32 nb = 0;
+        while (nb < NVME_PIPE_DEPTH && segi < nseg) {
+            if (cur_blocks == 0) {
+                segi++;
+                if (segi < nseg) {
+                    cur_lba = segs[segi].start_lba;
+                    cur_phys = segs[segi].buf_phys;
+                    cur_blocks = segs[segi].bytes / _block_size;
+                }
+                continue;
+            }
+            u32 n = cur_blocks > max_blocks ? max_blocks : (u32)cur_blocks;
+            if (nvme_make_rw_cmd(&batch[nb], cur_lba, cur_phys, n, false, nb) != 0) {
+                rc = -1;
+                break;
+            }
+            cur_lba += n;
+            cur_phys += (u64)n * _block_size;
+            cur_blocks -= n;
+            nb++;
+        }
+        if (rc != 0)
+            break;
+        if (nb != 0 && nvme_submit_pipe(batch, nb) != 0) {
+            rc = -1;
+            break;
+        }
     }
     pthread_mutex_unlock(&_lock);
     return rc == 0 ? (int32_t)total : -1;

@@ -8,6 +8,7 @@
 #include <bsp/bsp_aop.h>
 #include <bsp/bsp_admac.h>
 #include <bsp/bsp_cs42l84.h>
+#include "bsp_aop_hpai_cfg.h"
 #include <bsp/bsp_tas2764.h>
 #include "adt.h"
 #include "afk.h"
@@ -22,6 +23,7 @@
 #include <unistd.h>
 #include <ewoksys/proc.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <math.h>
 #include <string.h>
 
@@ -242,6 +244,45 @@ static int aop_set_state(u32 dev_id, u32 state, u32 param) {
     return r == 0 ? (int)rc : r;
 }
 
+static int aop_set_prop_blob(u32 dev_id, u32 modifier,
+        const void* data, u32 len) {
+    if (!g_audio_svc || !data || !len)
+        return -1;
+    size_t total = 52u + (size_t)len;
+    uint8_t* m = (uint8_t*)calloc(1, total);
+    if (!m)
+        return -1;
+    struct {
+        u32 _zero0; u32 unk0; u32 calltype;
+        u8 _zero1[8]; u8 _zero2[8];
+        u32 _pad0; u32 hdr_len; u32 _pad1;
+        u32 dev_id; u32 modifier; u32 len2;
+    } __attribute__((packed, aligned(4))) h = {0};
+    _Static_assert(sizeof(h) == 52u, "AOP property header layout");
+    h.unk0 = 0xffffffffu;
+    h.calltype = 0xc3000005u;
+    h.hdr_len = len + 0x30u;
+    h.dev_id = dev_id;
+    h.modifier = modifier;
+    h.len2 = len;
+    memcpy(m, &h, sizeof(h));
+    memcpy(m + sizeof(h), data, len);
+    u32 rc = 0;
+    int r = afk_epic_notify_rpc(g_audio_svc->epic, g_audio_svc->channel, 0x20,
+            m, total, NULL, NULL, 5000, &rc);
+    free(m);
+    printf("aop: setprop blob dev=%08x mod=%u len=%u r=%d rc=%08x\n",
+            dev_id, modifier, len, r, rc);
+    return r == 0 ? (int)rc : r;
+}
+
+static int aop_attach_ok(u32 dev_id) {
+    int r = aop_attach(dev_id);
+    if (r == 0 || (u32)r == 0xe00002d5u)
+        return 0;
+    return r < 0 ? r : -1;
+}
+
 static void aop_print_mca(u32 dev_id) {
     struct {
         u32 _zero0;
@@ -367,6 +408,11 @@ int bsp_aop_probe(void) {
     printf("aop: dart vm_base=0x%lx\n", (unsigned long)vm_base);
     if (dart_add_stream(dart, 8) != 0) {
         g_stage = 45;
+        return g_stage;
+    }
+    /* ADMAC0 (LEAP/HPAI microphone array) is DART stream 10 on T8132. */
+    if (dart_add_stream(dart, 10) != 0) {
+        g_stage = 46;
         return g_stage;
     }
 
@@ -526,6 +572,15 @@ static struct {
     uint32_t next_done;
 } g_cap;
 
+static struct {
+    int open;
+    struct rtkit_buffer bfr;
+    uint32_t period;
+    uint32_t buflen;
+    uint32_t ready_mask;
+    uint32_t next_done;
+} g_hpai_cap;
+
 
 static int aop_get_mca(u32 dev_id, u8 cfg[109]) {
     struct {
@@ -645,7 +700,7 @@ int bsp_aop_set_cout_rate(uint32_t rate) {
 int bsp_aop_audio_stream_open_rate(int use_spkr, uint32_t rate) {
     if (g_stream.open)
         return 0;
-    if (g_cap.open)
+    if (g_cap.open || g_hpai_cap.open)
         return -1;
     if (!g_aop_inited) {
         int r = bsp_aop_probe();
@@ -801,7 +856,7 @@ void bsp_aop_audio_stream_close(void) {
 int bsp_aop_capture_stream_open(void) {
     if (g_cap.open)
         return 0;
-    if (g_stream.open)
+    if (g_stream.open || g_hpai_cap.open)
         return -1;
     if (!g_aop_inited) {
         int r = bsp_aop_probe();
@@ -895,6 +950,138 @@ void bsp_aop_capture_stream_close(void) {
         rtkit_free_buffer(g_rtk, &g_cap.bfr);
     g_cap.open = 0;
     g_cap.bfr.bfr = NULL;
+}
+
+int bsp_aop_hpai_capture_stream_open(void) {
+    if (g_hpai_cap.open)
+        return 0;
+    if (g_stream.open || g_cap.open)
+        return -1;
+    if (!g_aop_inited) {
+        int r = bsp_aop_probe();
+        if (r)
+            return -1;
+    }
+    if (!g_rtk || !g_audio_svc)
+        return -1;
+    if (bsp_admac0_init() != 0)
+        return -2;
+    if (aop_attach_ok(aop_fourcc("pdm0")) != 0 ||
+            aop_attach_ok(aop_fourcc("hpai")) != 0)
+        return -3;
+    int have_lpai = (aop_attach_ok(aop_fourcc("lpai")) == 0);
+    if (aop_attach_ok(aop_fourcc("lilb")) != 0)
+        return -3;
+    if (have_lpai) {
+        /* T8132 uses the T6041 AOP flow: property 300 is the writable
+         * LpaiChannelControl mask (supported/enabled/history = 7).  The
+         * older property 301 LpaiChannelConfig is read-only on this
+         * firmware (kIOReturnNotWritable). */
+        uint8_t lpai_ctl[12];
+        memset(lpai_ctl, 0, sizeof(lpai_ctl));
+        lpai_ctl[0] = 7u;
+        lpai_ctl[4] = 7u;
+        lpai_ctl[8] = 7u;
+        int lr = aop_set_prop_blob(aop_fourcc("lpai"), 300,
+                lpai_ctl, sizeof(lpai_ctl));
+        if (lr != 0) {
+            printf("aop: lpai channel control rc=%d, trying legacy cfg\n", lr);
+            uint8_t lpai_cfg[16];
+            memset(lpai_cfg, 0, sizeof(lpai_cfg));
+            lpai_cfg[0] = 7u;
+            lpai_cfg[4] = 7u;
+            lpai_cfg[8] = 1u;
+            lpai_cfg[12] = 7u;
+            lr = aop_set_prop_blob(aop_fourcc("lpai"), 301,
+                    lpai_cfg, sizeof(lpai_cfg));
+            if (lr != 0)
+                printf("aop: lpai channel config rc=%d\n", lr);
+        }
+    }
+    int r = aop_set_prop_blob(aop_fourcc("pdm0"), 200,
+            bsp_aop_pdm_cfg, sizeof(bsp_aop_pdm_cfg));
+    if (r != 0)
+        return -4;
+    r = aop_set_prop_blob(aop_fourcc("pdm0"), 212,
+            bsp_aop_decim_hf_cfg, sizeof(bsp_aop_decim_hf_cfg));
+    if (r != 0)
+        return -5;
+    u32 hpai = aop_fourcc("hpai");
+    r = aop_set_state(hpai, aop_fourcc("pw1 "), 0);
+    if (r != 0)
+        return -7;
+    memset(&g_hpai_cap, 0, sizeof(g_hpai_cap));
+    g_hpai_cap.period = 0x1e00u; /* 640 frames * 3ch * 4B */
+    g_hpai_cap.buflen = g_hpai_cap.period * 4u;
+    if (!rtkit_alloc_buffer(g_rtk, &g_hpai_cap.bfr, g_hpai_cap.buflen)) {
+        aop_set_state(hpai, aop_fourcc("idle"), 0);
+        return -6;
+    }
+    memset(g_hpai_cap.bfr.bfr, 0, g_hpai_cap.bfr.sz);
+    r = bsp_admac0_rx_start(1, g_hpai_cap.bfr.dva,
+            g_hpai_cap.buflen, g_hpai_cap.period);
+    if (r != 0) {
+        rtkit_free_buffer(g_rtk, &g_hpai_cap.bfr);
+        aop_set_state(hpai, aop_fourcc("idle"), 0);
+        g_hpai_cap.bfr.bfr = NULL;
+        return r;
+    }
+    r = aop_set_state(hpai, aop_fourcc("pwrd"), 1);
+    if (r != 0) {
+        bsp_admac0_rx_stop(1);
+        rtkit_free_buffer(g_rtk, &g_hpai_cap.bfr);
+        aop_set_state(hpai, aop_fourcc("idle"), 0);
+        g_hpai_cap.bfr.bfr = NULL;
+        return -8;
+    }
+    g_hpai_cap.open = 1;
+    g_hpai_cap.ready_mask = 0;
+    g_hpai_cap.next_done = 0;
+    printf("aop: hpai capture started period=%u\n", (unsigned)g_hpai_cap.period);
+    return 0;
+}
+
+int bsp_aop_hpai_capture_stream_pop(uint8_t** period_ptr) {
+    if (!g_hpai_cap.open)
+        return -1;
+    int n = bsp_admac0_rx_service(1);
+    if (n < 0) {
+        bsp_aop_hpai_capture_stream_close();
+        return -2;
+    }
+    for (int i = 0; i < n; i++) {
+        g_hpai_cap.ready_mask |= 1u << (g_hpai_cap.next_done & 3u);
+        g_hpai_cap.next_done++;
+    }
+    if (!g_hpai_cap.ready_mask)
+        return -1;
+    unsigned idx = 0;
+    while (idx < 4 && !(g_hpai_cap.ready_mask & (1u << idx)))
+        idx++;
+    if (idx >= 4)
+        return -1;
+    g_hpai_cap.ready_mask &= ~(1u << idx);
+    if (period_ptr)
+        *period_ptr = (uint8_t*)g_hpai_cap.bfr.bfr + idx * g_hpai_cap.period;
+    return (int)idx;
+}
+
+uint32_t bsp_aop_hpai_capture_stream_period_bytes(void) {
+    return g_hpai_cap.open ? g_hpai_cap.period : 0;
+}
+
+void bsp_aop_hpai_capture_stream_close(void) {
+    if (!g_hpai_cap.open)
+        return;
+    bsp_admac0_rx_stop(1);
+    u32 hpai = aop_fourcc("hpai");
+    aop_set_state(hpai, aop_fourcc("pw1 "), 1);
+    aop_set_state(hpai, aop_fourcc("idle"), 0);
+    if (g_rtk && g_hpai_cap.bfr.bfr)
+        rtkit_free_buffer(g_rtk, &g_hpai_cap.bfr);
+    g_hpai_cap.open = 0;
+    g_hpai_cap.bfr.bfr = NULL;
+    printf("aop: hpai capture closed\n");
 }
 
 int bsp_aop_capture_probe(uint32_t hold_ms) {

@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <ewoksys/kernel_tic.h>
 #include <ewoksys/vdevice.h>
+#include <bsp/bsp_gpio.h>
 #include <ewoksys/vfs.h>
 #include <ewoksys/proc.h>
 #include <ewoksys/proto.h>
@@ -40,7 +41,10 @@ struct pcm_config {
 #define DPA_CMD_WRITE  0x1002
 #define DPA_CMD_STATUS 0x1003
 #define DPA_CMD_STOP   0x1004
+static int _speaker_id = -1;
 static int _use_dp;
+static int _dp_stopped;
+static uint64_t _dp_retry_ms;
 static int _dp_vol = 100;
 
 static pthread_mutex_t _lock = PTHREAD_MUTEX_INITIALIZER;
@@ -51,6 +55,8 @@ static bool _reader_parked;
 static int _forced_route = -1; /* -1 auto, 0 cout, 1 spkr */
 static int _last_vol = -1;
 static int _last_vol_spkr = -1;
+static int _muted;
+static int _mute_saved_vol = 80;
 static vdevice_t* _sound_dev;
 
 static uint8_t* _ring;
@@ -60,7 +66,9 @@ static struct pcm_config _cfg;
 static int _configured;
 static int _prepared;
 static int _capture;
+static int _use_hpai;
 static int _use_spkr;
+static int _snd_sleeping;
 static uint32_t _in_frame;
 static uint32_t _out_rate;
 static uint32_t _out_period;
@@ -149,6 +157,16 @@ static int dpa_cmd(int cmd, const void* data, int len, int* out_val) {
     return r;
 }
 
+static void display_privacy_set(int on) {
+    proto_t in, out;
+    PF->init(&in);
+    PF->addi(&in, on ? 1 : 0);
+    PF->init(&out);
+    (void)dev_cntl("/dev/disp0", 0x1007, &in, &out);
+    PF->clear(&in);
+    PF->clear(&out);
+}
+
 static void resampler_reset(void) {
     _rs_have_prev = false;
     _rs_t = 0;
@@ -184,6 +202,7 @@ static int32_t sample_to_s24(const uint8_t* p, int bytes) {
 }
 
 static int read_volume_percent(void);
+static bool dp_audio_reopen_locked(void);
 
 static void emit_out(double l, double r) {
     int32_t il = clamp24(l);
@@ -205,6 +224,14 @@ static void emit_out(double l, double r) {
     if (_out_channels == 2) {
         frame[0] = (uint32_t)il & 0xffffffu;
         frame[1] = (uint32_t)ir & 0xffffffu;
+    } else if (_out_channels == 6) {
+        /* J604 AOP speaker slots: LW1 0, RW1 1, LW2 2, RW2 3, LT 4, RT 5. */
+        frame[0] = (uint32_t)il & 0xffffffu;
+        frame[1] = (uint32_t)ir & 0xffffffu;
+        frame[2] = frame[0];
+        frame[3] = frame[1];
+        frame[4] = frame[0];
+        frame[5] = frame[1];
     } else {
         uint32_t m = ((uint32_t)((il + ir) / 2)) & 0xffffffu;
         for (int i = 0; i < 6; i++)
@@ -274,7 +301,84 @@ static void capture_emit_sample(double v, int sb, int ch, uint8_t* out, uint32_t
     *outlen += (uint32_t)(sb * ch);
 }
 
+static int caproute_is_intmic(void) {
+    int fd = open("/tmp/m4soundd.caproute", O_RDONLY);
+    if (fd < 0)
+        return 0;
+    char b[32];
+    memset(b, 0, sizeof(b));
+    int n = (int)read(fd, b, sizeof(b) - 1);
+    close(fd);
+    if (n <= 0)
+        return 0;
+    return strstr(b, "intmic") != NULL || strstr(b, "hpai") != NULL;
+}
+
+static void capture_feeder_hpai(void) {
+    static uint8_t outbuf[0x4000];
+    for (;;) {
+        uint8_t* src = NULL;
+        int pi = bsp_aop_hpai_capture_stream_pop(&src);
+        if (pi == -2)
+            display_privacy_set(0);
+        if (pi < 0 || !src)
+            break;
+        uint32_t period = bsp_aop_hpai_capture_stream_period_bytes();
+        uint32_t frames = period / 12u; /* 3ch float32, 48 kHz */
+        uint32_t outlen = 0;
+        int sb = _cfg.bit_depth / 8;
+        int ch = _cfg.channels;
+        double ratio = 48000.0 / (double)_cfg.rate;
+        uint32_t frame_bytes = (uint32_t)(sb * ch);
+        uint32_t max_out = (uint32_t)(1.0 / ratio) + 2u;
+        uint32_t reserve = max_out * frame_bytes;
+        if (reserve > sizeof(outbuf))
+            reserve = sizeof(outbuf);
+        for (uint32_t i = 0; i < frames; i++) {
+            const uint8_t* fp = src + i * 12u;
+            float f[3];
+            memcpy(f, fp, sizeof(f));
+            double sum = 0.0;
+            for (int c = 0; c < 3; c++) {
+                double v = (double)f[c];
+                if (v != v)
+                    v = 0.0;
+                if (v > 1.0) v = 1.0;
+                if (v < -1.0) v = -1.0;
+                sum += v;
+            }
+            double cur = (sum / 3.0) * 8388607.0;
+            if (outlen + reserve > sizeof(outbuf)) {
+                ring_push(outbuf, outlen);
+                outlen = 0;
+            }
+            if (!_cap_have_prev) {
+                _cap_prev = cur;
+                _cap_t = 0.0;
+                _cap_have_prev = true;
+                capture_emit_sample(cur, sb, ch, outbuf, &outlen);
+                _cap_t += ratio;
+            } else {
+                while (_cap_t <= 1.0) {
+                    double a = _cap_t;
+                    capture_emit_sample(_cap_prev + (cur - _cap_prev) * a,
+                            sb, ch, outbuf, &outlen);
+                    _cap_t += ratio;
+                }
+                _cap_prev = cur;
+                _cap_t -= 1.0;
+            }
+        }
+        if (outlen)
+            ring_push(outbuf, outlen);
+    }
+}
+
 static void capture_feeder_once(void) {
+    if (_use_hpai) {
+        capture_feeder_hpai();
+        return;
+    }
     static uint8_t outbuf[0x4000];
     for (;;) {
         uint8_t* src = NULL;
@@ -329,6 +433,8 @@ static void capture_feeder_once(void) {
 
 static void dp_feeder_once(void) {
     static uint8_t chunk[8192];
+    if (_dp_stopped)
+        return;
     for (;;) {
         uint32_t want = _ring_used;
         if (!want)
@@ -345,6 +451,12 @@ static void dp_feeder_once(void) {
         if (dpa_cmd(DPA_CMD_WRITE, chunk, (int)got, &accepted) != 0 ||
                 accepted < 0) {
             ring_rewind(got);
+            /* The link was reset or the endpoint terminated.  Stop the old
+             * displayd-side stream and let the feeder retry DPA_CMD_OPEN. */
+            int dummy = 0;
+            (void)dpa_cmd(DPA_CMD_STOP, NULL, 0, &dummy);
+            _dp_stopped = 1;
+            _dp_retry_ms = kernel_tic_ms(0) + 2000ULL;
             return;
         }
         if ((uint32_t)accepted < got)
@@ -358,17 +470,21 @@ static void feeder_once(void) {
     if (!_configured || !_ring)
         return;
     if (_use_dp) {
-        dp_feeder_once();
+        if (!_snd_sleeping && !_dp_stopped)
+            dp_feeder_once();
         return;
     }
     bsp_aop_audio_stream_service();
     static uint8_t period_buf[0x8000];
+    uint32_t period = _out_period;
+    if (period > sizeof(period_buf))
+        period = (uint32_t)sizeof(period_buf);
     for (;;) {
         uint8_t* dst = NULL;
         int pi = bsp_aop_audio_stream_pop_free(&dst);
         if (pi < 0 || !dst)
             break;
-        uint32_t got = ring_pop(period_buf, _out_period);
+        uint32_t got = ring_pop(period_buf, period);
         memcpy(dst, period_buf, got);
         if (got < _out_period)
             memset(dst + got, 0, _out_period - got);
@@ -379,18 +495,74 @@ static void feeder_once(void) {
 static int hw_params_locked(const struct pcm_config* cfg);
 static void apply_volume_percent(int prefer_spkr);
 
+static void write_volume_percent(int vol) {
+    if (vol < 0)
+        vol = 0;
+    if (vol > 100)
+        vol = 100;
+    int fd = open("/tmp/m4soundd.volume", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0)
+        return;
+    char b[16];
+    int n = snprintf(b, sizeof(b), "%d\n", vol);
+    if (n > 0)
+        (void)write(fd, b, (size_t)n);
+    close(fd);
+}
+
+static void remote_button_once(void) {
+    for (int n = 0; n < 16; n++) {
+        int btn = bsp_cs42l84_remote_poll();
+        if (btn <= 0)
+            break;
+        if (btn & BSP_CS42L84_BTN_PLAYPAUSE)
+            slog("m4soundd: headset play/pause\n");
+        int delta = 0;
+        if (btn & BSP_CS42L84_BTN_VOL_UP)
+            delta += 5;
+        if (btn & BSP_CS42L84_BTN_VOL_DOWN)
+            delta -= 5;
+        if (delta) {
+            int cur = read_volume_percent();
+            if (cur < 0)
+                cur = 80; /* matches TAS2764 -20 dB default (DVC 0xa1) */
+            int nv = cur + delta;
+            if (nv < 0)
+                nv = 0;
+            if (nv > 100)
+                nv = 100;
+            write_volume_percent(nv);
+            slog("m4soundd: headset volume %d%%\n", nv);
+            if (_configured && !_capture)
+                apply_volume_percent(_use_spkr);
+        }
+    }
+}
+
 static void* feeder_thread(void* arg) {
     (void)arg;
     uint32_t fault_tick = 0;
     int amp_fault_hold = 0;
+    uint64_t remote_ms = 0;
     for (;;) {
         usleep(_configured ? 2000 : 20000);
         bool wake_wr = false, wake_rd = false;
         pthread_mutex_lock(&_lock);
+        uint64_t now_ms = kernel_tic_ms(0);
+        if (now_ms - remote_ms >= 30ULL) {
+            remote_ms = now_ms;
+            if (!_snd_sleeping)
+                remote_button_once();
+        }
+        if (_configured && _ring && _use_dp && _dp_stopped &&
+                !_snd_sleeping && now_ms >= _dp_retry_ms) {
+            if (!dp_audio_reopen_locked())
+                _dp_retry_ms = now_ms + 2000ULL;
+        }
         if (_configured && _ring) {
             if (_capture) {
                 capture_feeder_once();
-            } else {
+            } else if (!_snd_sleeping) {
                 feeder_once();
                 if ((++fault_tick % 100u) == 0) {
                     if (_forced_route < 0) {
@@ -421,10 +593,15 @@ static void* feeder_thread(void* arg) {
                         uint8_t fl[6];
                         if (bsp_tas2764_read_faults(fl) == 0) {
                             if (fl[0] & 0x03u) {
-                                bsp_tas2764_set_unmuted(0);
-                                bsp_tas2764_clear_faults();
-                                amp_fault_hold = 5;
-                                slog("m4soundd: TAS2764 fault ltch0=%02x, amp muted\n", fl[0]);
+                                /* J604 apple,sdz-group-fail-closed: over-temp /
+                                 * over-current shuts the whole SDZ group down
+                                 * until reload. */
+                                if (!bsp_tas2764_group_failed()) {
+                                    bsp_tas2764_group_fail();
+                                    slog("m4soundd: TAS2764 group fault ltch0=%02x, SDZ failed closed\n",
+                                            fl[0]);
+                                }
+                                amp_fault_hold = 0;
                             } else if (amp_fault_hold > 0 &&
                                     --amp_fault_hold == 0) {
                                 if (bsp_tas2764_set_unmuted(1) == 0)
@@ -464,6 +641,8 @@ static void drain_locked(void) {
         kernel_tic_nsec(&start);
         while (_configured && _ring && _ring_used > 0) {
             dp_feeder_once();
+            if (_dp_stopped)
+                break;
             kernel_tic_nsec(&now);
             if (now - start > 15000000000ULL)
                 break;
@@ -497,7 +676,12 @@ static void drain_locked(void) {
 static void close_stream_locked(void) {
     if (_configured) {
         if (_capture) {
-            bsp_aop_capture_stream_close();
+            if (_use_hpai) {
+                bsp_aop_hpai_capture_stream_close();
+                display_privacy_set(0);
+            } else
+                bsp_aop_capture_stream_close();
+            _use_hpai = 0;
         } else {
             if (_ring)
                 drain_locked();
@@ -519,6 +703,8 @@ static void close_stream_locked(void) {
     _in_frame = 0;
     _out_period = _out_frame = _out_channels = 0;
     _use_dp = 0;
+    _dp_stopped = 0;
+    _dp_retry_ms = 0;
     _dp_vol = 100;
     _use_spkr = 0;
     _forced_route = -1;
@@ -576,7 +762,9 @@ static int hw_params_locked(const struct pcm_config* cfg) {
         (cfg->bit_depth % 8) || cfg->channels < 1 || cfg->channels > 2 ||
         cfg->rate < 8000 || cfg->rate > 192000)
         return -EINVAL;
+    int want_capture = _capture;
     close_stream_locked();
+    _capture = want_capture;
     memset(&_cfg, 0, sizeof(_cfg));
     memcpy(&_cfg, cfg, sizeof(_cfg));
     _in_frame = (uint32_t)(_cfg.channels * (_cfg.bit_depth / 8));
@@ -586,7 +774,17 @@ static int hw_params_locked(const struct pcm_config* cfg) {
             _cfg.channels < 1 || _cfg.channels > 2 ||
             (_cfg.bit_depth != 16 && _cfg.bit_depth != 24 && _cfg.bit_depth != 32))
             return -EINVAL;
-        int cr = bsp_aop_capture_stream_open();
+        _use_hpai = caproute_is_intmic();
+        if (_use_hpai)
+            display_privacy_set(1);
+        int cr = _use_hpai ? bsp_aop_hpai_capture_stream_open()
+                : bsp_aop_capture_stream_open();
+        if (cr != 0 && _use_hpai) {
+            slog("m4soundd: intmic capture open failed %d, using jack\n", cr);
+            display_privacy_set(0);
+            _use_hpai = 0;
+            cr = bsp_aop_capture_stream_open();
+        }
         if (cr != 0) {
             slog("m4soundd: capture stream open failed %d\n", cr);
             return cr;
@@ -594,7 +792,13 @@ static int hw_params_locked(const struct pcm_config* cfg) {
         if (!_ring)
             _ring = (uint8_t*)malloc(SW_RING_BYTES);
         if (!_ring) {
-            bsp_aop_capture_stream_close();
+            if (_use_hpai) {
+                bsp_aop_hpai_capture_stream_close();
+                display_privacy_set(0);
+                _use_hpai = 0;
+            } else {
+                bsp_aop_capture_stream_close();
+            }
             return -ENOMEM;
         }
         ring_reset();
@@ -604,7 +808,7 @@ static int hw_params_locked(const struct pcm_config* cfg) {
         _capture = 1;
         slog("m4soundd: capture %d Hz %d-bit %dch opened\n",
                 _cfg.rate, _cfg.bit_depth, _cfg.channels);
-        int lfd = open("/tmp/m4soundd.last", O_WRONLY | O_CREAT | O_TRUNC);
+        int lfd = open("/tmp/m4soundd.last", O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (lfd >= 0) {
             char lb[48];
             int ln = snprintf(lb, sizeof(lb), "capture %u\n", _cfg.rate);
@@ -677,7 +881,7 @@ static int hw_params_locked(const struct pcm_config* cfg) {
         _prepared = 1;
         slog("m4soundd: hw %d Hz %d-bit %dch -> dp period=%u\n",
                 _cfg.rate, _cfg.bit_depth, _cfg.channels, _out_period);
-        int lfd = open("/tmp/m4soundd.last", O_WRONLY | O_CREAT | O_TRUNC);
+        int lfd = open("/tmp/m4soundd.last", O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (lfd >= 0) {
             char lb[48];
             int ln = snprintf(lb, sizeof(lb), "dp 48000\n");
@@ -719,7 +923,7 @@ static int hw_params_locked(const struct pcm_config* cfg) {
     slog("m4soundd: hw %d Hz %d-bit %dch -> %s period=%u\n",
             _cfg.rate, _cfg.bit_depth, _cfg.channels,
             _use_spkr ? "spkr" : "cout", _out_period);
-    int lfd = open("/tmp/m4soundd.last", O_WRONLY | O_CREAT | O_TRUNC);
+    int lfd = open("/tmp/m4soundd.last", O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (lfd >= 0) {
         char lb[64];
         int ln = snprintf(lb, sizeof(lb), "%s %u\n",
@@ -895,8 +1099,160 @@ static int sound_dev_cntl(vdevice_t* dev, int from_pid, int cmd, proto_t* in,
     return 0;
 }
 
+static char* sound_reply(const char* s) {
+    char* ret = (char*)malloc(strlen(s) + 1);
+    if (ret != NULL)
+        strcpy(ret, s);
+    return ret;
+}
+
+static bool dp_audio_reopen_locked(void) {
+    int period = -1;
+    if (dpa_cmd(DPA_CMD_OPEN, NULL, 0, &period) != 0 || period <= 0)
+        return false;
+    _out_period = (uint32_t)period;
+    ring_reset();
+    resampler_reset();
+    _last_vol = -1;
+    _dp_vol = read_volume_percent();
+    if (_dp_vol < 0)
+        _dp_vol = 100;
+    _dp_stopped = 0;
+    _dp_retry_ms = 0;
+    slog("m4soundd: DP audio reopened period=%u\n", (unsigned)_out_period);
+    return true;
+}
+
+static char* sound_dev_cmd(vdevice_t* dev, int from_pid, int argc,
+        char** argv, void* p) {
+    (void)dev; (void)from_pid; (void)p;
+    if (argc <= 0 || !argv || !argv[0])
+        return NULL;
+    if (!strcmp(argv[0], "help"))
+        return sound_reply("usage: devcmd /dev/sound0 volume [status|mute|up|down|0-100]|sleep|wake|status|help\n");
+    if (!strcmp(argv[0], "volume")) {
+        pthread_mutex_lock(&_lock);
+        int cur = read_volume_percent();
+        if (cur < 0)
+            cur = 80;
+        if (argc >= 2 && argv[1] != NULL && strcmp(argv[1], "status") != 0) {
+            int nv = cur;
+            if (!strcmp(argv[1], "mute")) {
+                if (_muted || cur == 0) {
+                    _muted = 0;
+                    nv = _mute_saved_vol > 0 ? _mute_saved_vol : 80;
+                } else {
+                    _mute_saved_vol = cur;
+                    _muted = 1;
+                    nv = 0;
+                }
+            } else if (!strcmp(argv[1], "up") || !strcmp(argv[1], "down")) {
+                int step = (argc >= 3 && argv[2] != NULL) ? atoi(argv[2]) : 5;
+                if (step <= 0)
+                    step = 5;
+                _muted = 0;
+                nv = cur + (!strcmp(argv[1], "up") ? step : -step);
+            } else {
+                nv = atoi(argv[1]);
+                _muted = (nv <= 0) ? 1 : 0;
+            }
+            if (nv < 0)
+                nv = 0;
+            if (nv > 100)
+                nv = 100;
+            write_volume_percent(nv);
+            cur = nv;
+            if (_configured && !_capture && !_snd_sleeping) {
+                if (_use_dp) {
+                    _dp_vol = nv;
+                } else {
+                    _last_vol = -1;
+                    apply_volume_percent(_use_spkr);
+                }
+            }
+            slog("m4soundd: volume %d%% (muted=%d)\n", nv, _muted);
+        }
+        int muted = _muted || cur == 0;
+        pthread_mutex_unlock(&_lock);
+        char buf[64];
+        snprintf(buf, sizeof(buf), "volume=%d%% muted=%d\n", cur, muted);
+        return sound_reply(buf);
+    }
+    if (!strcmp(argv[0], "status")) {
+        char buf[192];
+        pthread_mutex_lock(&_lock);
+        const char* route = _use_dp ? "dp" : (_use_spkr ? "spkr" : "codec");
+        int configured = _configured;
+        int capture = _capture;
+        int use_hpai = _use_hpai;
+        int sleeping = _snd_sleeping;
+        int dp_stopped = _dp_stopped;
+        uint32_t out_rate = _out_rate;
+        uint32_t out_period = _out_period;
+        pthread_mutex_unlock(&_lock);
+        int vol = read_volume_percent();
+        if (vol < 0)
+            vol = 80;
+        snprintf(buf, sizeof(buf),
+                "sound: configured=%d capture=%d hpai=%d route=%s sleeping=%d "
+                "dp_stopped=%d rate=%u period=%u speaker_id=%d volume=%d%%\n",
+                configured, capture, use_hpai, route, sleeping, dp_stopped,
+                (unsigned)out_rate, (unsigned)out_period, _speaker_id, vol);
+        return sound_reply(buf);
+    }
+    if (!strcmp(argv[0], "sleep")) {
+        pthread_mutex_lock(&_lock);
+        _snd_sleeping = 1;
+        if (_configured && !_capture && !_use_dp) {
+            if (_use_spkr)
+                bsp_tas2764_set_unmuted(0);
+            else
+                bsp_cs42l84_mute();
+        } else if (_configured && !_capture && _use_dp && !_dp_stopped) {
+            int dummy = 0;
+            if (dpa_cmd(DPA_CMD_STOP, NULL, 0, &dummy) == 0)
+                _dp_stopped = 1;
+            else
+                slog("m4soundd: DP audio stop on sleep failed\n");
+        }
+        pthread_mutex_unlock(&_lock);
+        return sound_reply("sleeping\n");
+    }
+    if (!strcmp(argv[0], "wake")) {
+        pthread_mutex_lock(&_lock);
+        if (_snd_sleeping) {
+            _snd_sleeping = 0;
+            if (_configured && !_capture && !_use_dp) {
+                if (_use_spkr)
+                    bsp_tas2764_set_unmuted(1);
+                else
+                    (void)bsp_cs42l84_unmute_rate(_out_rate);
+                _last_vol = -1;
+                _last_vol_spkr = -1;
+                apply_volume_percent(_use_spkr);
+            } else if (_dp_stopped && _configured && !_capture && _use_dp) {
+                if (!dp_audio_reopen_locked()) {
+                    _dp_retry_ms = kernel_tic_ms(0) + 2000ULL;
+                    slog("m4soundd: DP audio reopen on wake failed, retrying\n");
+                }
+            }
+        }
+        pthread_mutex_unlock(&_lock);
+        return sound_reply("awake\n");
+    }
+    return NULL;
+}
+
 int main(int argc, char** argv) {
     const char* mnt = argc > 1 ? argv[1] : "/dev/sound0";
+    /* J604 ADT function-speaker-id0/1: pinctrl_ap GPIO4/13.  bsp_gpio
+     * flattens nub(32) -> smc(18) -> aop(57) before pinctrl_ap. */
+    enum { SPEAKER_ID0_GPIO = 107 + 4, SPEAKER_ID1_GPIO = 107 + 13 };
+    bsp_gpio_config(SPEAKER_ID0_GPIO, 0);
+    bsp_gpio_config(SPEAKER_ID1_GPIO, 0);
+    _speaker_id = (bsp_gpio_read(SPEAKER_ID0_GPIO) ? 1 : 0) |
+            (bsp_gpio_read(SPEAKER_ID1_GPIO) ? 2 : 0);
+    slog("m4soundd: speaker-id=%d\n", _speaker_id);
     pthread_t tid;
     if (pthread_create(&tid, NULL, feeder_thread, NULL) != 0)
         return 1;
@@ -911,6 +1267,7 @@ int main(int argc, char** argv) {
     dev.read = sound_read;
     dev.dev_cntl = sound_dev_cntl;
     dev.check_poll_events = sound_check_poll_events;
+    dev.cmd = sound_dev_cmd;
     _sound_dev = &dev;
     return device_run(&dev, mnt, FS_TYPE_CHAR, 0666, false);
 }

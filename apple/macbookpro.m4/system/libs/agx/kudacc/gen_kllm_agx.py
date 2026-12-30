@@ -23,7 +23,7 @@ ltu8_defs = "\n".join(l for l in inc if not l.startswith("# ") and l != ltu8_des
 with tempfile.TemporaryDirectory(prefix="kudacc-agx.") as tmp:
     raw = os.path.join(tmp, "raw.h")
     env = dict(os.environ, KUDACC_AGX_LAYOUT=layout)
-    subprocess.run([kudacc, "--target", "apple.m4", "-o", raw, src],
+    subprocess.run([kudacc, "--target", "agx", "-o", raw, src],
                    check=True, env=env)
     text = open(raw).read()
 

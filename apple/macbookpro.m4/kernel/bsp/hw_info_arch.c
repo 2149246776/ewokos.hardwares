@@ -121,6 +121,8 @@ void sys_info_init_arch(void) {
         memcpy(pd.bt_mac, _bi.bt_mac, 6);
         pd.eth_pci_bus = _bi.eth_pci_bus;
         pd.eth_pci_bus_end = _bi.eth_pci_bus_end;
+        pd.dtb_addr = _bi.dtb_addr;
+        pd.dtb_size = (uint32_t)_bi.dtb_size;
     }
     memcpy(_sys_info.platform_data, &pd,
             sizeof(pd) < PLATFORM_DATA_SIZE ? sizeof(pd) : PLATFORM_DATA_SIZE);

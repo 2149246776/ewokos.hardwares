@@ -46,6 +46,7 @@ basic_sys: kernel_heads ewok_heads platform_headers
 	$(MAKE) -C $(SYS_ROOT_DIR)/gui/drivers/usbfat32fsd BSP_LFLAGS=-lbsp
 	$(MAKE) -C $(SYS_ROOT_DIR)/gui/drivers/hid_keybd
 	$(MAKE) -C $(SYS_ROOT_DIR)/gui/drivers/hid_moused
+	$(MAKE) -C $(SYS_ROOT_DIR)/gui/drivers/hid_touchpadd
 	$(MAKE) -C $(SYS_ROOT_DIR)/gui/drivers/btd BSP_LFLAGS=-lbsp
 	$(MAKE) -C drivers
 	$(MAKE) -C $(SYS_ROOT_DIR)/network HW=$(HW) ARCH=$(ARCH)
@@ -57,12 +58,12 @@ basic_sys: kernel_heads ewok_heads platform_headers
 # idiom as dgx.spark's ops.dgx.cubin -> /models/ops.cubin).
 	@mkdir -p $(TARGET_DIR)/models
 	@cp -p $(TARGET_DIR)/lib/kuda/ops.m4 $(TARGET_DIR)/models/ops.cubin
-	@if [ ! -d ../firmware/brcm ] || [ ! -f ../firmware/apple/avd-fw-v5-t1.bin ]; then \
+	@if [ ! -d ../firmware/brcm ] || [ ! -f ../firmware/apple/avd-fw-v5-t1.bin ] || [ ! -f ../firmware/apple/tpmtfw-j604.bin ]; then \
 		echo "ERROR: missing Apple M4 firmware; obtain it per docs/firmware.md (MacBook Pro firmware must be captured from this target)"; exit 1; \
 	fi
 	@mkdir -p ${TARGET_DIR}/etc/firmware/brcm ${TARGET_DIR}/usr/lib/firmware/apple
 	@cp -p ../firmware/brcm/* ${TARGET_DIR}/etc/firmware/brcm/
-	@cp -p ../firmware/apple/avd-fw-v5-t1.bin ${TARGET_DIR}/usr/lib/firmware/apple/
+	@cp -p ../firmware/apple/avd-fw-v5-t1.bin ../firmware/apple/tpmtfw-j604.bin ${TARGET_DIR}/usr/lib/firmware/apple/
 	@mkdir -p ${TARGET_DIR}/etc
 	@cp -Rp etc/basic/. ${TARGET_DIR}/etc/
 
@@ -107,6 +108,7 @@ desktop_sys: basic_sys
 	@cp -p $(EWOKOS_ROOT_DIR)/projects/usr/x/xlauncher/xlauncher.json \
 		${TARGET_DIR}/usr/x/xlauncher/xlauncher.json
 	@cp -p $(SYS_ROOT_DIR)/xwin/etc/x/x.json ${TARGET_DIR}/etc/x/x.json
+	@cp -p $(SYS_ROOT_DIR)/xwin/etc/x/xtouchpad.json ${TARGET_DIR}/etc/x/xtouchpad.json
 	@cp -Rp etc/xwin/. ${TARGET_DIR}/etc/
 
 3d_apps:

@@ -34,18 +34,16 @@ __global__ void __launch_bounds__(128) kllm_q4k_s4(
         float sxc = xc.x + xc.y + xc.z + xc.w;
 #define Q4C2(ACC, QV, HR, SR) do { \
             float2 dm = __unpack_half2(SR); \
-            float4 hv = __unpack_unorm4x8((HR)); \
-            float d = dm.x * 65025.0f; \
-            float mn = dm.y * 255.0f; \
-            float ds0 = d * hv.x; \
-            float ds1 = d * hv.z; \
-            float mm0 = mn * hv.y; \
-            float mm1 = mn * hv.w; \
+            uint32_t hb = (HR); \
+            float ds0 = dm.x * (float)(hb & 255u); \
+            float ds1 = dm.x * (float)((hb >> 16u) & 255u); \
+            float mm0 = dm.y * (float)((hb >> 8u) & 255u); \
+            float mm1 = dm.y * (float)((hb >> 24u) & 255u); \
             float4 qlo = __unpack_unorm4x8((QV) & 0x0f0f0f0fu); \
             float4 qhi = __unpack_unorm4x8(((QV) >> 4u) & 0x0f0f0f0fu); \
-            ACC = fmaf(ds0, dot(qlo, xa), ACC); \
+            ACC = fmaf(ds0 * 255.0f, dot(qlo, xa), ACC); \
             ACC = fmaf(-mm0, sxa, ACC); \
-            ACC = fmaf(ds1, dot(qhi, xc), ACC); \
+            ACC = fmaf(ds1 * 255.0f, dot(qhi, xc), ACC); \
             ACC = fmaf(-mm1, sxc, ACC); \
         } while (0)
         Q4C2(a0, qv.x, hl.x, hs.x);
@@ -272,18 +270,16 @@ __global__ void __launch_bounds__(128) kllm_q4k_gu_s(
         float sxc = xc.x + xc.y + xc.z + xc.w;
 #define Q4C2(ACC, QV, HR, SR) do { \
             float2 dm = __unpack_half2(SR); \
-            float4 hv = __unpack_unorm4x8((HR)); \
-            float d = dm.x * 65025.0f; \
-            float mn = dm.y * 255.0f; \
-            float ds0 = d * hv.x; \
-            float ds1 = d * hv.z; \
-            float mm0 = mn * hv.y; \
-            float mm1 = mn * hv.w; \
+            uint32_t hb = (HR); \
+            float ds0 = dm.x * (float)(hb & 255u); \
+            float ds1 = dm.x * (float)((hb >> 16u) & 255u); \
+            float mm0 = dm.y * (float)((hb >> 8u) & 255u); \
+            float mm1 = dm.y * (float)((hb >> 24u) & 255u); \
             float4 qlo = __unpack_unorm4x8((QV) & 0x0f0f0f0fu); \
             float4 qhi = __unpack_unorm4x8(((QV) >> 4u) & 0x0f0f0f0fu); \
-            ACC = fmaf(ds0, dot(qlo, xa), ACC); \
+            ACC = fmaf(ds0 * 255.0f, dot(qlo, xa), ACC); \
             ACC = fmaf(-mm0, sxa, ACC); \
-            ACC = fmaf(ds1, dot(qhi, xc), ACC); \
+            ACC = fmaf(ds1 * 255.0f, dot(qhi, xc), ACC); \
             ACC = fmaf(-mm1, sxc, ACC); \
         } while (0)
         Q4C2(ag0, qg.x, ghl.x, ghs.x);
@@ -299,16 +295,46 @@ __global__ void __launch_bounds__(128) kllm_q4k_gu_s(
         gh4 += bstrideh; uh4 += bstrideh;
         xb4 += 64u;
     }
-    for (int o = 16; o; o >>= 1) {
-        ag0 += __shfl_down_sync(0xffffffffu, ag0, o);
-        ag1 += __shfl_down_sync(0xffffffffu, ag1, o);
-        ag2 += __shfl_down_sync(0xffffffffu, ag2, o);
-        ag3 += __shfl_down_sync(0xffffffffu, ag3, o);
-        au0 += __shfl_down_sync(0xffffffffu, au0, o);
-        au1 += __shfl_down_sync(0xffffffffu, au1, o);
-        au2 += __shfl_down_sync(0xffffffffu, au2, o);
-        au3 += __shfl_down_sync(0xffffffffu, au3, o);
-    }
+    ag0 += __shfl_down_sync(0xffffffffu, ag0, 16u);
+    ag0 += __shfl_down_sync(0xffffffffu, ag0, 8u);
+    ag0 += __shfl_down_sync(0xffffffffu, ag0, 4u);
+    ag0 += __shfl_down_sync(0xffffffffu, ag0, 2u);
+    ag0 += __shfl_down_sync(0xffffffffu, ag0, 1u);
+    ag1 += __shfl_down_sync(0xffffffffu, ag1, 16u);
+    ag1 += __shfl_down_sync(0xffffffffu, ag1, 8u);
+    ag1 += __shfl_down_sync(0xffffffffu, ag1, 4u);
+    ag1 += __shfl_down_sync(0xffffffffu, ag1, 2u);
+    ag1 += __shfl_down_sync(0xffffffffu, ag1, 1u);
+    ag2 += __shfl_down_sync(0xffffffffu, ag2, 16u);
+    ag2 += __shfl_down_sync(0xffffffffu, ag2, 8u);
+    ag2 += __shfl_down_sync(0xffffffffu, ag2, 4u);
+    ag2 += __shfl_down_sync(0xffffffffu, ag2, 2u);
+    ag2 += __shfl_down_sync(0xffffffffu, ag2, 1u);
+    ag3 += __shfl_down_sync(0xffffffffu, ag3, 16u);
+    ag3 += __shfl_down_sync(0xffffffffu, ag3, 8u);
+    ag3 += __shfl_down_sync(0xffffffffu, ag3, 4u);
+    ag3 += __shfl_down_sync(0xffffffffu, ag3, 2u);
+    ag3 += __shfl_down_sync(0xffffffffu, ag3, 1u);
+    au0 += __shfl_down_sync(0xffffffffu, au0, 16u);
+    au0 += __shfl_down_sync(0xffffffffu, au0, 8u);
+    au0 += __shfl_down_sync(0xffffffffu, au0, 4u);
+    au0 += __shfl_down_sync(0xffffffffu, au0, 2u);
+    au0 += __shfl_down_sync(0xffffffffu, au0, 1u);
+    au1 += __shfl_down_sync(0xffffffffu, au1, 16u);
+    au1 += __shfl_down_sync(0xffffffffu, au1, 8u);
+    au1 += __shfl_down_sync(0xffffffffu, au1, 4u);
+    au1 += __shfl_down_sync(0xffffffffu, au1, 2u);
+    au1 += __shfl_down_sync(0xffffffffu, au1, 1u);
+    au2 += __shfl_down_sync(0xffffffffu, au2, 16u);
+    au2 += __shfl_down_sync(0xffffffffu, au2, 8u);
+    au2 += __shfl_down_sync(0xffffffffu, au2, 4u);
+    au2 += __shfl_down_sync(0xffffffffu, au2, 2u);
+    au2 += __shfl_down_sync(0xffffffffu, au2, 1u);
+    au3 += __shfl_down_sync(0xffffffffu, au3, 16u);
+    au3 += __shfl_down_sync(0xffffffffu, au3, 8u);
+    au3 += __shfl_down_sync(0xffffffffu, au3, 4u);
+    au3 += __shfl_down_sync(0xffffffffu, au3, 2u);
+    au3 += __shfl_down_sync(0xffffffffu, au3, 1u);
     if (lane == 0u) {
         float gx = ag0, ux = au0;
         y[row0] = (gx / (1.0f + __expf(-gx))) * ux;

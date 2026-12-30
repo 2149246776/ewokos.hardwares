@@ -19,6 +19,7 @@
 #include <ewoksys/syscall.h>
 #include <bsp/dwc3.h>
 #include "atc_usb_tunables.h"
+#include "atc_j604_cio_tunables.h"
 
 /* DWC3 core registers */
 #define DWC3_GCTL             0xc110u
@@ -405,6 +406,30 @@ static void atc_configure_lanes(bool swapped) {
             (CROSSBAR_SINGLE_PMA_008 << 5));
 }
 
+static void atc_j604_apply_cio(int phase, int lane) {
+    const struct m4_atc_tunable* t = 0;
+    unsigned int n = 0;
+    /* phase 0: cio-common, 1: cio-lane, 2: cio-post */
+    if (_active_atc_idx == 0) {
+        if (phase == 0) { t = m4_atc_j604_cio0_common; n = m4_atc_j604_cio0_common_count; }
+        else if (phase == 1 && lane == 0) { t = m4_atc_j604_cio0_lane0; n = m4_atc_j604_cio0_lane0_count; }
+        else if (phase == 1) { t = m4_atc_j604_cio0_lane1; n = m4_atc_j604_cio0_lane1_count; }
+        else { t = m4_atc_j604_cio0_post; n = m4_atc_j604_cio0_post_count; }
+    } else if (_active_atc_idx == 1) {
+        if (phase == 0) { t = m4_atc_j604_cio1_common; n = m4_atc_j604_cio1_common_count; }
+        else if (phase == 1 && lane == 0) { t = m4_atc_j604_cio1_lane0; n = m4_atc_j604_cio1_lane0_count; }
+        else if (phase == 1) { t = m4_atc_j604_cio1_lane1; n = m4_atc_j604_cio1_lane1_count; }
+        else { t = m4_atc_j604_cio1_post; n = m4_atc_j604_cio1_post_count; }
+    } else if (_active_atc_idx == 3) {
+        if (phase == 0) { t = m4_atc_j604_cio3_common; n = m4_atc_j604_cio3_common_count; }
+        else if (phase == 1 && lane == 0) { t = m4_atc_j604_cio3_lane0; n = m4_atc_j604_cio3_lane0_count; }
+        else if (phase == 1) { t = m4_atc_j604_cio3_lane1; n = m4_atc_j604_cio3_lane1_count; }
+        else { t = m4_atc_j604_cio3_post; n = m4_atc_j604_cio3_post_count; }
+    }
+    if (t && n)
+        apply_tunables(_core, t, n);
+}
+
 static int atc_usb3_power_on(int swap_override) {
     if (atc_power_on() != 0)
         return -1;
@@ -414,15 +439,27 @@ static int atc_usb3_power_on(int swap_override) {
     else
         swapped = swap_override != 0;
 
+    int j604 = _active_atc_idx == 0 || _active_atc_idx == 1 ||
+            _active_atc_idx == 3;
     apply_tunables(_axi2af, m4_atc_tun_axi2af, m4_atc_tun_axi2af_count);
     apply_tunables(_core, m4_atc_tun_common_b, m4_atc_tun_common_b_count);
+    if (j604)
+        atc_j604_apply_cio(0, 0);
     if (swapped) {
         apply_tunables(_core, m4_atc_tun_lane1_usb, m4_atc_tun_lane1_usb_count);
-        apply_tunables(_core, m4_atc_tun_lane0_cio, m4_atc_tun_lane0_cio_count);
+        if (j604)
+            atc_j604_apply_cio(1, 0);
+        else
+            apply_tunables(_core, m4_atc_tun_lane0_cio, m4_atc_tun_lane0_cio_count);
     } else {
         apply_tunables(_core, m4_atc_tun_lane0_usb, m4_atc_tun_lane0_usb_count);
-        apply_tunables(_core, m4_atc_tun_lane1_cio, m4_atc_tun_lane1_cio_count);
+        if (j604)
+            atc_j604_apply_cio(1, 1);
+        else
+            apply_tunables(_core, m4_atc_tun_lane1_cio, m4_atc_tun_lane1_cio_count);
     }
+    if (j604)
+        atc_j604_apply_cio(2, 0);
 
     setb(_core, ACIOPHY_CFG0, ACIOPHY_CFG0_COMMON_SMALL);
     usleep(10);

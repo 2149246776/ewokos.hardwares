@@ -1,10 +1,8 @@
-/* Apple M4 (T8132) USB host glue for the fixed host-only DWC3 port group.
+/* Apple M4 MacBook Pro (J604) USB host glue.
  *
- * dwc3_2 (0x412280000) + atcphy2 drive a permanent host-only controller whose
- * single root port feeds Apple's on-board USB2/USB3 Gen2 hub pair (USB2 hub
- * 05ac:800b + USB3 Gen2 hub 05ac:800c). Firmware may leave it in an arbitrary
- * state, so dwc3.c performs the Apple DWC3/ATC PHY host take-over and this
- * layer owns the xHCI controller + shared EwokOS USB policy.
+ * Three USB-C ports are wired to dwc3_0/1/3 (ATC0 Left Front, ATC1 Left Rear,
+ * ATC3 Right).  ATC2 is the fixed HDMI DisplayPort PHY on J604 and has no USB
+ * controller, so unlike the Mac mini M4 there is no internal front hub.
  */
 #include <bsp/bsp_usb.h>
 #include <bsp/xhci.h>
@@ -34,30 +32,28 @@
 #include <apple_m4_platform.h>
 
 #define BSP_USB_MAX_DEVS 16
-#define BSP_USB_NUM_XHC 4
+#define BSP_USB_NUM_XHC 3
 #define BSP_USB_MAX_PORTS (BSP_USB_NUM_XHC * XHCI_MAX_PORTS)
 
-/* xhci0 is the fixed front hub controller (ATC2); xhci1..3 are the three
- * rear USB-C ports (ATC0 Back-middle, ATC1 Back-left, ATC3 Back-right). */
+/* The three J604 USB-C controllers: ATC0 Left Front, ATC1 Left Rear,
+ * ATC3 Right.  PD port indices match xHCI indices 0..2. */
 static const ewokos_addr_t APPLE_M4_XHCI_PHY_BASE[BSP_USB_NUM_XHC] = {
-    0x412280000ULL, 0x402280000ULL, 0x40a280000ULL, 0x41a280000ULL
+    0x402280000ULL, 0x40a280000ULL, 0x41a280000ULL
 };
 static const char* const APPLE_M4_XHCI_NAME[BSP_USB_NUM_XHC] = {
-    "dwc3-front-host", "usbc-middle", "usbc-left", "usbc-right"
+    "usbc-left-front", "usbc-left-rear", "usbc-right"
 };
-static const int APPLE_M4_ATC_INDEX[BSP_USB_NUM_XHC] = { 2, 0, 1, 3 };
+static const int APPLE_M4_ATC_INDEX[BSP_USB_NUM_XHC] = { 0, 1, 3 };
 #define XHCI_BAR_VA_BASE  0x53000000ULL
 #define XHCI_BAR_MAP_SIZE 0x10000u
 
 /* Each DWC3 host controller has a pair of output DARTs (streams 0/1). */
 static const ewokos_addr_t USB_DART_PHYS[BSP_USB_NUM_XHC][2] = {
-    { 0x412f00000ULL, 0x412f80000ULL },
     { 0x402f00000ULL, 0x402f80000ULL },
     { 0x40af00000ULL, 0x40af80000ULL },
     { 0x41af00000ULL, 0x41af80000ULL },
 };
 static const ewokos_addr_t USB_DART_VA[BSP_USB_NUM_XHC][2] = {
-    { 0x53600000ULL, 0x53700000ULL },
     { 0x5c100000ULL, 0x5c200000ULL },
     { 0x5c300000ULL, 0x5c400000ULL },
     { 0x5c500000ULL, 0x5c600000ULL },
@@ -412,10 +408,14 @@ static void detect_display_owned_atcs(void) {
     close(fd);
     if (n <= 0)
         return;
-    if (strstr(buf, "ATC3"))
-        _display_owned_atc[3] = true;
+    if (strstr(buf, "ATC0"))
+        _display_owned_atc[0] = true;
     if (strstr(buf, "ATC1"))
         _display_owned_atc[1] = true;
+    if (strstr(buf, "ATC2"))
+        _display_owned_atc[2] = true;
+    if (strstr(buf, "ATC3"))
+        _display_owned_atc[3] = true;
     for (int i = 0; i < 4; ++i) {
         if (_display_owned_atc[i])
             slog("bsp_usb: ATC%d owned by displayd DP path\n", i);
@@ -428,17 +428,26 @@ int bsp_usb_atc_owned_by_display(int atc_idx) {
     return _display_owned_atc[atc_idx] ? 1 : 0;
 }
 
+static int bsp_usb_xhci_present_count(void) {
+    int n = 0;
+    for (int i = 0; i < BSP_USB_NUM_XHC; i++) {
+        if (_xhcs[i].present)
+            n++;
+    }
+    return n;
+}
+
 static void bsp_usb_write_state(void) {
-    int fd = open("/tmp/usb_state", O_WRONLY | O_CREAT | O_TRUNC);
+    int fd = open("/tmp/usb_state", O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0)
         return;
     char b[192];
     int n = snprintf(b, sizeof(b),
-            "controllers=%d root_ports=%d x0=%u x1=%u x2=%u x3=%u present=%d%d%d%d display_atc=%d%d%d%d\n",
-            _xhci_found,
+            "controllers=%d root_ports=%d x0=%u x1=%u x2=%u present=%d%d%d display_atc=%d%d%d%d\n",
+            bsp_usb_xhci_present_count(),
             bsp_usb_root_port_count(),
-            _xhc_ports[0], _xhc_ports[1], _xhc_ports[2], _xhc_ports[3],
-            _xhcs[0].present, _xhcs[1].present, _xhcs[2].present, _xhcs[3].present,
+            _xhc_ports[0], _xhc_ports[1], _xhc_ports[2],
+            _xhcs[0].present, _xhcs[1].present, _xhcs[2].present,
             _display_owned_atc[0], _display_owned_atc[1],
             _display_owned_atc[2], _display_owned_atc[3]);
     if (n > 0)
@@ -454,18 +463,6 @@ static int xhci_bring_up(void) {
     _qemu_mode = (sys_get_sys_info(&si) == 0 && si.mmio.size > 0x01000000u);
     if (!_qemu_mode)
         detect_display_owned_atcs();
-    if (!_qemu_mode) {
-        /* pinctrl_ap pins 101/198 (flattened 208/305): Linux keeps both
-         * output-high as USB3 hub flash-OE/reset hogs. */
-        bsp_gpio_write(208, 1);
-        bsp_gpio_config(208, GPIO_OUTPUT);
-        bsp_gpio_write(305, 1);
-        bsp_gpio_config(305, GPIO_OUTPUT);
-    }
-    if (!_qemu_mode && dwc3_m4_power_enable() != 0) {
-        slog("bsp_usb: atc2 power enable failed\n");
-        return 0;
-    }
     if (!_qemu_mode) {
         int power_ok = 1;
         for (int k = 0; k < BSP_USB_NUM_XHC; ++k) {
@@ -499,10 +496,10 @@ static int xhci_bring_up(void) {
             }
             if (!(st.status & BSP_USBPD_STATUS_PLUG))
                 continue;
-            _usbc_flip[p + 1] = (st.status & BSP_USBPD_STATUS_FLIP) ? 1 : 0;
+            _usbc_flip[p] = (st.status & BSP_USBPD_STATUS_FLIP) ? 1 : 0;
             int host = (st.status & BSP_USBPD_STATUS_DATAROLE) != 0;
             slog("bsp_usb: pd %s plug flip=%d host=%d\n",
-                    st.label, _usbc_flip[p + 1], host);
+                    st.label, _usbc_flip[p], host);
             if (!host) {
                 int r = bsp_usbpd_set_data_role(st.usid, 1);
                 slog("bsp_usb: pd %s role-swap-host rc=%d\n", st.label, r);
@@ -627,7 +624,7 @@ int bsp_usb_reinit(void) {
 }
 
 int bsp_usb_pd_port_flip(int pd_port) {
-    int idx = pd_port + 1;
+    int idx = pd_port;
     if (pd_port < 0 || pd_port >= BSP_USBPD_PORTS || idx >= BSP_USB_NUM_XHC)
         return 0;
     return _usbc_flip[idx] ? 1 : 0;
@@ -636,7 +633,7 @@ int bsp_usb_pd_port_flip(int pd_port) {
 /* Rebuild a rear controller's ATC/DWC3/xHCI with a new plug orientation before
  * usbhostd scans its root port. Only safe while no xHCI device is attached. */
 int bsp_usb_reorient_pd_port(int pd_port, int flip) {
-    int idx = pd_port + 1;
+    int idx = pd_port;
     if (pd_port < 0 || pd_port >= BSP_USBPD_PORTS || idx >= BSP_USB_NUM_XHC)
         return -1;
     if (!_xhc_mapped[idx])
@@ -651,6 +648,7 @@ int bsp_usb_reorient_pd_port(int pd_port, int flip) {
     for (int j = 0; j < idx; ++j)
         flat_base += (int)_xhc_ports[j];
     int old_ports = (int)_xhc_ports[idx];
+    int old_flip = _usbc_flip[idx];
     _usbc_flip[idx] = flip ? 1 : 0;
     memset(&_xhcs[idx], 0, sizeof(_xhcs[idx]));
     _xhc_ports[idx] = 0;
@@ -658,7 +656,8 @@ int bsp_usb_reorient_pd_port(int pd_port, int flip) {
     for (int k = flat_base; k < flat_base + old_ports && k < BSP_USB_MAX_PORTS; ++k)
         _prev_connected[k] = false;
     if (apple_m4_xhci_start(idx, _display_owned_atc[APPLE_M4_ATC_INDEX[idx]]) != 0) {
-        slog("bsp_usb: xhci%d reorient flip=%d failed\n", idx, _usbc_flip[idx]);
+        _usbc_flip[idx] = old_flip;
+        slog("bsp_usb: xhci%d reorient flip=%d failed\n", idx, flip);
         return -1;
     }
     slog("bsp_usb: xhci%d reoriented flip=%d ports=%u\n",
@@ -667,9 +666,37 @@ int bsp_usb_reorient_pd_port(int pd_port, int flip) {
     return 0;
 }
 
+static void bsp_usb_retry_missing_xhci(void) {
+    static uint64_t retry_ms;
+    if (_qemu_mode || bsp_usb_xhci_present_count() >= BSP_USB_NUM_XHC)
+        return;
+    uint64_t now = kernel_tic_ms(0);
+    if (now < retry_ms)
+        return;
+    retry_ms = now + 5000ULL;
+    for (int i = 0; i < BSP_USB_NUM_XHC; i++) {
+        if (!_xhc_mapped[i] || _xhcs[i].present)
+            continue;
+        if (_xhc_dev_count[i] > 0)
+            continue;
+        bool usb2_only = _display_owned_atc[APPLE_M4_ATC_INDEX[i]];
+        if (apple_m4_xhci_start(i, usb2_only) == 0) {
+            _xhci_found = bsp_usb_xhci_present_count();
+            slog("bsp_usb: xhci%d retry ready ports=%u\n", i, _xhc_ports[i]);
+            bsp_usb_write_state();
+        }
+    }
+}
+
 void bsp_usb_prescan(void) {
-    if (_pd_ready)
-        bsp_usbc_poll();
+    if (!_pd_ready) {
+        if (bsp_usbpd_init() == 0)
+            _pd_ready = true;
+        else
+            return;
+    }
+    bsp_usbc_poll();
+    bsp_usb_retry_missing_xhci();
 }
 
 void bsp_usb_poll(void) {

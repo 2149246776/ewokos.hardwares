@@ -1,10 +1,12 @@
 #include <bsp/bsp_sd.h>
+#include <bsp/bsp_sdhci.h>
 
-/* No SD backend on Apple M4: root fs is the loader ramdisk (bsp_bootfs). */
+/* Persistent rootfs is NVMe; the on-board SDXC reader (GL9755) is an
+ * optional second block device for sdfsd/fat32fsd when no NVMe flag is used. */
 int bsp_sd_init(void) {
-    return -1;
+    return bsp_sdhci_init();
 }
 
 int bsp_sd_init_physical(void) {
-    return -1;
+    return bsp_sdhci_init();
 }

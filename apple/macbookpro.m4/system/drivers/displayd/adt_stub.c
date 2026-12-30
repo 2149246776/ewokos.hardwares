@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: MIT */
-/* Minimal hard-coded Apple M4 (J773g) ADT view for the user-space display
- * driver. Values come from the captured J773g 26.6.2 ADT dump (see docs).
+/* Minimal hard-coded Apple M4 MacBook Pro (J604) ADT view for the user-space
+ * display driver.  Shared T8132 node bases follow the J604/T8132 layout; the
+ * runtime device tree from m1n1 overrides firmware reserved-memory maps and
+ * root compatible while present.
  */
 #include "adt.h"
 #include "firmware.h"
@@ -32,6 +34,8 @@ int is_mac = 1;
 #define N_DART_DISPEXT0 15
 #define N_MAPPER_DISPEXT0 16
 #define N_ATCPHY3    17
+#define N_ATCPHY0    32
+#define N_ATCPHY2    33
 #define N_ANS        18
 #define N_AOP        19
 #define N_AOP_NUB    20
@@ -44,6 +48,8 @@ int is_mac = 1;
 #define N_DART_DISPEXT1 27
 #define N_MAPPER_DISPEXT1 28
 #define N_ATCPHY1    29
+#define N_MTP        30
+#define N_MTP_NUB    31
 
 static int path_to_node(const char* path) {
     if (!path)
@@ -60,10 +66,14 @@ static int path_to_node(const char* path) {
         return N_DART_DCPEXT0;
     if (!strcmp(path, "/arm-io/dart-dispext0"))
         return N_DART_DISPEXT0;
-    if (!strcmp(path, "/arm-io/atc-phy3") || !strcmp(path, "/arm-io/atcphy3"))
-        return N_ATCPHY3;
+    if (!strcmp(path, "/arm-io/atc-phy0") || !strcmp(path, "/arm-io/atcphy0"))
+        return N_ATCPHY0;
     if (!strcmp(path, "/arm-io/atc-phy1") || !strcmp(path, "/arm-io/atcphy1"))
         return N_ATCPHY1;
+    if (!strcmp(path, "/arm-io/atc-phy2") || !strcmp(path, "/arm-io/atcphy2"))
+        return N_ATCPHY2;
+    if (!strcmp(path, "/arm-io/atc-phy3") || !strcmp(path, "/arm-io/atcphy3"))
+        return N_ATCPHY3;
     if (!strcmp(path, "/arm-io/dcpext1"))
         return N_DCPEXT1;
     if (!strcmp(path, "/arm-io/dart-dcpext1"))
@@ -82,6 +92,8 @@ static int path_to_node(const char* path) {
         return N_AOP;
     if (!strcmp(path, "/arm-io/dart-aop"))
         return N_DART_AOP;
+    if (!strcmp(path, "/arm-io/mtp"))
+        return N_MTP;
     if (!strcmp(path, "/vram"))
         return N_VRAM;
     if (!strcmp(path, "/product"))
@@ -121,6 +133,7 @@ int adt_first_child_offset(const void* a, int nodeoffset) {
         case N_DCPEXT1: return N_DCPEXT1_NUB;
         case N_DART_DCPEXT1: return N_MAPPER_DCPEXT1;
         case N_DART_DISPEXT1: return N_MAPPER_DISPEXT1;
+        case N_MTP: return N_MTP_NUB;
         default: return -1;
     }
 }
@@ -670,6 +683,10 @@ bool adt_is_compatible(const void* a, int nodeoffset, const char* compat) {
         const char* want = compat;
         if (!strcmp(compat, "J773gAP"))
             want = "apple,j773g";
+        else if (!strcmp(compat, "J604AP") || !strcmp(compat, "J604"))
+            want = "apple,j604";
+        else if (!strcmp(compat, "J713AP") || !strcmp(compat, "J713"))
+            want = "apple,j713";
         if (root_compatible_len > 0) {
             for (int off = 0; off < root_compatible_len; ) {
                 const char* s = root_compatible + off;
@@ -677,17 +694,30 @@ bool adt_is_compatible(const void* a, int nodeoffset, const char* compat) {
                 while (off + len < root_compatible_len && s[len]) len++;
                 if (len && !strcmp(s, want))
                     return true;
+                if (len && (!strcmp(want, "apple,j604") &&
+                        (strstr(s, "j604") || strstr(s, "J604"))))
+                    return true;
+                if (len && (!strcmp(want, "apple,j773g") && strstr(s, "j773")) )
+                    return true;
                 off += len + 1;
             }
             return false;
         }
-        return !strcmp(compat, "J773gAP");
+        return !strcmp(compat, "J604AP") || !strcmp(compat, "J604") ||
+               !strcmp(compat, "apple,j604");
     }
     if (nodeoffset == N_DPTX_PHY)
         return !strcmp(compat, "dptx-phy,t8122");
-    if (nodeoffset == N_ATCPHY3 || nodeoffset == N_ATCPHY1)
+    if (nodeoffset == N_ATCPHY0 || nodeoffset == N_ATCPHY1 ||
+            nodeoffset == N_ATCPHY2 || nodeoffset == N_ATCPHY3)
         return !strcmp(compat, "atc-phy,t8132") ||
                !strcmp(compat, "atcphy,t8132");
+    if (nodeoffset == N_DCP || nodeoffset == N_DCP_NUB)
+        return !strcmp(compat, "apple,t8132-dcp") ||
+               !strcmp(compat, "apple,dcp");
+    if (nodeoffset == N_DCPEXT0 || nodeoffset == N_DCPEXT1)
+        return !strcmp(compat, "apple,t8132-dcpext") ||
+               !strcmp(compat, "apple,dcpext");
     if (nodeoffset == N_DART_DCP || nodeoffset == N_DART_DISP0 ||
             nodeoffset == N_DART_DCPEXT0 || nodeoffset == N_DART_DISPEXT0 ||
             nodeoffset == N_DART_DCPEXT1 || nodeoffset == N_DART_DISPEXT1)
@@ -722,6 +752,8 @@ int adt_get_reg(const void* a, int* path, const char* prop, int idx, u64* addr, 
         if (idx == 0) {
             if (!dcp_mmio)
                 dcp_mmio = m4_map_mmio(0x30ae00000ULL, 0x10000);
+            if (!dcp_mmio)
+                return -1;
             *addr = (u64)(uintptr_t)dcp_mmio;
             if (size)
                 *size = 0x10000;
@@ -733,6 +765,8 @@ int adt_get_reg(const void* a, int* path, const char* prop, int idx, u64* addr, 
         if (idx == 0) {
             if (!dcp_ext0_mmio)
                 dcp_ext0_mmio = m4_map_mmio(0x286e00000ULL, 0x10000);
+            if (!dcp_ext0_mmio)
+                return -1;
             *addr = (u64)(uintptr_t)dcp_ext0_mmio;
             if (size)
                 *size = 0x10000;
@@ -744,6 +778,8 @@ int adt_get_reg(const void* a, int* path, const char* prop, int idx, u64* addr, 
         if (idx == 0) {
             if (!dcp_ext1_mmio)
                 dcp_ext1_mmio = m4_map_mmio(0x48ae00000ULL, 0x10000);
+            if (!dcp_ext1_mmio)
+                return -1;
             *addr = (u64)(uintptr_t)dcp_ext1_mmio;
             if (size)
                 *size = 0x10000;
@@ -755,6 +791,8 @@ int adt_get_reg(const void* a, int* path, const char* prop, int idx, u64* addr, 
         if (idx == 0) {
             if (!smc_mmio)
                 smc_mmio = m4_map_mmio(0x38c600000ULL, 0x90000);
+            if (!smc_mmio)
+                return -1;
             *addr = (u64)(uintptr_t)smc_mmio;
             if (size)
                 *size = 0x90000;
@@ -773,6 +811,8 @@ int adt_get_reg(const void* a, int* path, const char* prop, int idx, u64* addr, 
         if (idx == 0) {
             if (!phy_dptx_mmio)
                 phy_dptx_mmio = m4_map_mmio(0x39a740000ULL, 0x10000);
+            if (!phy_dptx_mmio)
+                return -1;
             *addr = (u64)(uintptr_t)phy_dptx_mmio;
             if (size)
                 *size = 0x10000;
@@ -781,6 +821,8 @@ int adt_get_reg(const void* a, int* path, const char* prop, int idx, u64* addr, 
         if (idx == 1) {
             if (!phy_core_mmio)
                 phy_core_mmio = m4_map_mmio(0x39a700000ULL, 0x4000);
+            if (!phy_core_mmio)
+                return -1;
             *addr = (u64)(uintptr_t)phy_core_mmio;
             if (size)
                 *size = 0x4000;
@@ -793,6 +835,8 @@ int adt_get_reg(const void* a, int* path, const char* prop, int idx, u64* addr, 
             static void* aop_asc_mmio;
             if (!aop_asc_mmio)
                 aop_asc_mmio = m4_map_mmio(0x390600000ULL, 0x9000);
+            if (!aop_asc_mmio)
+                return -1;
             *addr = (u64)(uintptr_t)aop_asc_mmio;
             if (size)
                 *size = 0x9000;
@@ -804,9 +848,25 @@ int adt_get_reg(const void* a, int* path, const char* prop, int idx, u64* addr, 
         if (idx == 0) {
             if (!ans_mmio)
                 ans_mmio = m4_map_mmio(0x481600000ULL, 0x10000);
+            if (!ans_mmio)
+                return -1;
             *addr = (u64)(uintptr_t)ans_mmio;
             if (size)
                 *size = 0x10000;
+            return 0;
+        }
+        return -1;
+    }
+    if (node == N_MTP) {
+        if (idx == 0) {
+            static void* mtp_asc_mmio;
+            if (!mtp_asc_mmio)
+                mtp_asc_mmio = m4_map_mmio(0x394600000ULL, 0x88000);
+            if (!mtp_asc_mmio)
+                return -1;
+            *addr = (u64)(uintptr_t)mtp_asc_mmio;
+            if (size)
+                *size = 0x88000;
             return 0;
         }
         return -1;

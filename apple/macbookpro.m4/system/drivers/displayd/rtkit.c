@@ -122,6 +122,9 @@ struct syslog_log {
     char msg[];
 };
 
+#define RTKIT_CRASHLOG_MAGIC 0x434c4845u /* CLHE */
+#define RTKIT_CRASHLOG_STR   0x43737472u /* Cstr */
+
 struct crashlog_hdr {
     u32 type;
     u32 ver;
@@ -435,7 +438,7 @@ static void rtkit_crashed(rtkit_dev_t *rtk)
 
     rtkit_printf("IOP crashed!\n");
 
-    if (!hdr || rtk->crashlog_bfr.sz < sizeof(*hdr) || hdr->type != 'CLHE' ||
+    if (!hdr || rtk->crashlog_bfr.sz < sizeof(*hdr) || hdr->type != RTKIT_CRASHLOG_MAGIC ||
         hdr->total_size < sizeof(*hdr) || hdr->total_size > rtk->crashlog_bfr.sz) {
         rtkit_printf("invalid crashlog header\n");
         return;
@@ -448,13 +451,13 @@ static void rtkit_crashed(rtkit_dev_t *rtk)
         if (rtkit_deadline_expired(rtk))
             return;
         struct crashlog_entry *p = (void *)cursor;
-        if (p->type == 'CLHE')
+        if (p->type == RTKIT_CRASHLOG_MAGIC)
             return;
         if (p->len < sizeof(*p) || p->len > (size_t)(end - cursor)) {
             rtkit_printf("invalid crashlog entry length\n");
             return;
         }
-        if (p->type == 'Cstr' && p->len >= sizeof(*p) + 4)
+        if (p->type == RTKIT_CRASHLOG_STR && p->len >= sizeof(*p) + 4)
             rtkit_printf("  Message %d: %.*s\n", p->payload[0],
                          (int)(p->len - sizeof(*p) - 4), &p->payload[4]);
         else
@@ -662,23 +665,34 @@ bool rtkit_boot(rtkit_dev_t *rtk)
         return false;
     }
 
-    if (!rtkit_recv_timeout(rtk, &msg, 2 * USEC_PER_SEC)) {
+    bool got_hello = false;
+    u64 hello_deadline = timeout_calculate(2 * USEC_PER_SEC);
+    while (!timeout_expired(hello_deadline)) {
+        if (!rtkit_recv_timeout(rtk, &msg, USEC_PER_SEC)) {
+            if (rtkit_deadline_expired(rtk) || timeout_expired(hello_deadline))
+                break;
+            continue;
+        }
+        if (msg.msg1 != RTKIT_EP_MGMT) {
+            rtkit_printf("ignoring message on EP 0x%x while waiting for HELLO\n",
+                    msg.msg1);
+            continue;
+        }
+        u32 type = FIELD_GET(MGMT_TYPE, msg.msg0);
+        if (type != MGMT_MSG_HELLO) {
+            rtkit_printf("ignoring mgmt type 0x%02x while waiting for HELLO\n",
+                    type);
+            continue;
+        }
+        got_hello = true;
+        break;
+    }
+    if (!got_hello) {
         rtkit_printf("did not receive HELLO\n");
         return false;
     }
 
-    if (msg.msg1 != RTKIT_EP_MGMT) {
-        rtkit_printf("expected HELLO but got message for EP 0x%x", msg.msg1);
-        return false;
-    }
-
-    u32 msgtype;
-    msgtype = FIELD_GET(MGMT_TYPE, msg.msg0);
-    if (msgtype != MGMT_MSG_HELLO) {
-        rtkit_printf("expected HELLO but got message with type 0x%02x", msgtype);
-
-        return false;
-    }
+    u32 msgtype = FIELD_GET(MGMT_TYPE, msg.msg0);
 
     u32 min_ver, max_ver, want_ver;
     min_ver = FIELD_GET(MGMT_MSG_HELLO_MINVER, msg.msg0);
@@ -711,23 +725,30 @@ bool rtkit_boot(rtkit_dev_t *rtk)
     bool got_epmap = false;
     bool trace_dcp = strcmp(rtk->name, "dcp") == 0;
     u32 epmap[8] = {0};
+    u64 epmap_deadline = timeout_calculate(5 * USEC_PER_SEC);
     while (!got_epmap) {
-        if (!rtkit_recv_timeout(rtk, &msg, 5 * USEC_PER_SEC)) {
+        if (timeout_expired(epmap_deadline)) {
+            rtkit_printf("couldn't receive message while waiting for endpoint map\n");
+            return false;
+        }
+        if (!rtkit_recv_timeout(rtk, &msg, USEC_PER_SEC)) {
+            if (!timeout_expired(epmap_deadline))
+                continue;
             rtkit_printf("couldn't receive message while waiting for endpoint map\n");
             return false;
         }
 
         if (msg.msg1 != RTKIT_EP_MGMT) {
-            rtkit_printf("expected management message while waiting for endpoint map but got "
-                         "message for endpoint 0x%x\n",
-                         msg.msg1);
-            return false;
+            rtkit_printf("ignoring message on EP 0x%x while waiting for endpoint map\n",
+                    msg.msg1);
+            continue;
         }
 
         msgtype = FIELD_GET(MGMT_TYPE, msg.msg0);
         if (msgtype != MGMT_MSG_EPMAP) {
-            rtkit_printf("expected endpoint map message but got 0x%x instead\n", msgtype);
-            return false;
+            rtkit_printf("ignoring mgmt type 0x%x while waiting for endpoint map\n",
+                    msgtype);
+            continue;
         }
 
         u32 bitmap = FIELD_GET(MGMT_MSG_EPMAP_BITMAP, msg.msg0);

@@ -303,6 +303,9 @@ typedef struct {
     uint8_t bt_mac[6];
     uint8_t eth_pci_bus;
     uint8_t eth_pci_bus_end;
+    uint64_t dtb_addr;
+    uint32_t dtb_size;
+    uint32_t _pad_dtb;
 } apple_m4_platform_data_t;
 
 /* ---- kernel-internal helpers (implemented in kernel/bsp) -------------- */

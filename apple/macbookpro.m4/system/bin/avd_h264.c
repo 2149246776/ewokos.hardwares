@@ -3773,7 +3773,7 @@ static uint32_t hevc_submit_slice_segment(struct avd_ctx* ctx,
         bool hflip, bool vflip, uint32_t coded_flags, uint32_t last_tile_block)
 {
     const struct v4l2_ctrl_hevc_pps* pps = run->pps;
-    uint32_t tb_x, tb_y, tile_block, tile_boundary;
+    uint32_t tb_x = 0, tb_y = 0, tile_block = 0, tile_boundary = 0;
     if (coded_flags & NEW_SLICE) {
         tb_x = sl->slice_segment_addr % pic_in_cts_width;
         tb_y = sl->slice_segment_addr / pic_in_cts_width;

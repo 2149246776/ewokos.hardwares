@@ -22,6 +22,8 @@ CFLAGS += -I $(SYS_DIR)/basic/libc/libewoksys/ewoksys/include \
 LIB_BSP_OBJS = $(ARCH)/src/bsp_init.o \
 	$(ARCH)/src/bsp_bootfs.o \
 	$(ARCH)/src/bsp_sd.o \
+	$(ARCH)/src/bsp_sdhci.o \
+	$(ARCH)/src/smc.o \
 	$(ARCH)/src/bsp_nvme.o \
 	$(ARCH)/src/bsp_gpio.o \
 	$(ARCH)/src/bsp_dart_pt.o \
@@ -70,7 +72,7 @@ $(BSP): $(LIB_BSP_OBJS) $(BUILD_DIR)/lib/libagx.a
 
 $(ARCH)/src/m4_plat.o $(ARCH)/src/m4_dart.o $(ARCH)/src/adt_stub.o \
 $(ARCH)/src/kboot_stub.o $(ARCH)/src/iova.o $(ARCH)/src/asc.o $(ARCH)/src/rtkit.o \
-$(ARCH)/src/afk.o: $(ARCH)/src/%.o: ../../drivers/displayd/%.c
+$(ARCH)/src/afk.o $(ARCH)/src/smc.o: $(ARCH)/src/%.o: ../../drivers/displayd/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 

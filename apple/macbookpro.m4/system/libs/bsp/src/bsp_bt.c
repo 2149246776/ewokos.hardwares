@@ -16,6 +16,7 @@
 
 #include <ewoksys/dma.h>
 #include <ewoksys/klog.h>
+#include <ewoksys/kernel_tic.h>
 #include <ewoksys/syscall.h>
 #include <sysinfo.h>
 #include <apple_m4_platform.h>
@@ -796,6 +797,8 @@ static int bt_pci_setup(void) {
     /* Keep both BCM4388 functions inside the same 32-bit bridge window:
      * WiFi BAR0 0x82000000, WiFi BAR2 0x80000000, BT BAR0 0x82010000,
      * BT BAR2 0x81000000 (CPU view adds the 0xb_00000000 outbound offset). */
+    uint32_t pci_cmd = bsp_pci_read32(&_pci, _loc.bus, _loc.dev, _loc.fn, 0x04);
+    bsp_pci_write32(&_pci, _loc.bus, _loc.dev, _loc.fn, 0x04, pci_cmd & ~2u);
     bsp_pci_write32(&_pci, 0, 0, 0, 0x20, 0x82008000u);
     bsp_pci_write32(&_pci, _loc.bus, _loc.dev, _loc.fn, 0x10, 0x82010004u);
     bsp_pci_write32(&_pci, _loc.bus, _loc.dev, _loc.fn, 0x14, 0u);
@@ -825,7 +828,10 @@ static int bt_pci_setup(void) {
         }
     }
     usleep(100000);
-    bsp_pci_enable(&_pci, _loc, 1);
+    if (bsp_pci_enable(&_pci, _loc, 1) != 0) {
+        slog("m4bt: pci enable failed\n");
+        return -1;
+    }
 
     bsp_pci_write32(&_pci, _loc.bus, _loc.dev, _loc.fn, 0x80, 0x18002000u);
     bsp_pci_write32(&_pci, _loc.bus, _loc.dev, _loc.fn, 0x70, 0x18109000u);
@@ -1103,21 +1109,47 @@ void bsp_bt_diag_str(char* buf, size_t size) {
 
 /* ---- post-reset controller setup (calibration / PTB / BD_ADDR) ---- */
 
+static void hci_drop_packet(int type) {
+    int len = -1;
+    if (type == 0x01) { /* HCI command: opcode(2) + plen(1) */
+        int a = bsp_bt_recv(10), b = bsp_bt_recv(10);
+        if (a < 0 || b < 0)
+            return;
+        len = bsp_bt_recv(10);
+    } else if (type == 0x02) { /* ACL: handle/flags(2) + len(2 LE) */
+        int a = bsp_bt_recv(10), b = bsp_bt_recv(10);
+        int c = bsp_bt_recv(10), d = bsp_bt_recv(10);
+        if (a < 0 || b < 0 || c < 0 || d < 0)
+            return;
+        len = c | (d << 8);
+    } else if (type == 0x03) { /* SCO: handle/flags(2) + len(1) */
+        int a = bsp_bt_recv(10), b = bsp_bt_recv(10);
+        if (a < 0 || b < 0)
+            return;
+        len = bsp_bt_recv(10);
+    }
+    if (len < 0)
+        return;
+    for (int i = 0; i < len; i++) {
+        if (bsp_bt_recv(10) < 0)
+            break;
+    }
+}
+
 static int hci_wait_event(uint8_t* evt, uint8_t* payload, uint8_t* plen,
         uint32_t timeout_ms) {
-    for (uint32_t waited = 0; waited <= timeout_ms; waited++) {
+    uint64_t deadline = kernel_tic_ms(0) + timeout_ms;
+    for (;;) {
+        if (kernel_tic_ms(0) > deadline)
+            break;
         int t = bsp_bt_recv(1);
         if (t < 0) {
             poll_all();
             continue;
         }
         if (t != 0x04) {
-            /* Drop unexpected non-event H4 bytes during setup. */
-            int pl = bsp_bt_recv(10);
-            if (pl > 0) {
-                for (int i = 0; i < pl; i++)
-                    (void)bsp_bt_recv(10);
-            }
+            /* Drop unexpected non-event H4 packets during setup. */
+            hci_drop_packet(t);
             continue;
         }
         int e = bsp_bt_recv(200);
@@ -1150,10 +1182,11 @@ static int hci_sync_command(uint16_t opcode, const uint8_t* params,
         memcpy(cmd + 3, params, param_len);
     if (bsp_bt_send(0x01, cmd, (size_t)param_len + 3u) != 0)
         return -1;
-    uint64_t start = 0;
-    (void)start;
     uint8_t evt = 0, payload[256], plen = 0;
-    for (uint32_t waited = 0; waited <= timeout_ms; waited += 10) {
+    uint64_t deadline = kernel_tic_ms(0) + timeout_ms;
+    for (;;) {
+        if (kernel_tic_ms(0) > deadline)
+            break;
         if (hci_wait_event(&evt, payload, &plen, 10) != 0)
             continue;
         if (evt == 0x0e && plen >= 3) {
@@ -1185,6 +1218,8 @@ static bool bt_mac_platform(uint8_t mac[6]) {
         return false;
     const apple_m4_platform_data_t* pd =
         (const apple_m4_platform_data_t*)si.platform_data;
+    if (!pd)
+        return false;
     memcpy(mac, pd->bt_mac, 6);
     slog("m4bt: platform bt_mac %02x:%02x:%02x:%02x:%02x:%02x\n",
             mac[5], mac[4], mac[3], mac[2], mac[1], mac[0]);
@@ -1195,10 +1230,115 @@ static bool bt_mac_platform(uint8_t mac[6]) {
     return any != 0 && all != 0xffu;
 }
 
+static uint32_t bt_be32(const uint8_t* p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static bool fdt_name_eq(const uint8_t* s, uint32_t max, const char* want) {
+    uint32_t i = 0;
+    for (;;) {
+        if (i >= max)
+            return false;
+        uint8_t c = s[i];
+        uint8_t w = (uint8_t)want[i];
+        if (c != w)
+            return false;
+        if (c == 0)
+            return true;
+        i++;
+    }
+}
+
+static uint8_t* bt_calibration_from_dtb(uint32_t* out_len) {
+    *out_len = 0;
+    sys_info_t si;
+    if (sys_get_sys_info(&si) != 0)
+        return NULL;
+    const apple_m4_platform_data_t* pd =
+        (const apple_m4_platform_data_t*)si.platform_data;
+    if (!pd || pd->dtb_addr == 0 || pd->dtb_size < 40)
+        return NULL;
+    uint64_t base = pd->dtb_addr & ~0x3fffULL;
+    uint32_t off = (uint32_t)(pd->dtb_addr & 0x3fffULL);
+    uint32_t map = (uint32_t)((pd->dtb_size + off + 0x3fffu) & ~0x3fffu);
+    ewokos_addr_t va = syscall3(SYS_MEM_MAP_NOCACHE, 0x5e000000ULL,
+            base, map);
+    if (va != 0x5e000000ULL)
+        return NULL;
+    const uint8_t* fdt = (const uint8_t*)(uintptr_t)va + off;
+    if (bt_be32(fdt) != 0xd00dfeedu)
+        return NULL;
+    uint32_t total = bt_be32(fdt + 4);
+    if (total < 40 || total > pd->dtb_size)
+        return NULL;
+    uint32_t off_struct = bt_be32(fdt + 8);
+    uint32_t off_strings = bt_be32(fdt + 12);
+    uint32_t size_strings = bt_be32(fdt + 32);
+    uint32_t size_struct = bt_be32(fdt + 36);
+    if (off_struct > total || size_struct > total - off_struct ||
+            off_strings > total || size_strings > total - off_strings)
+        return NULL;
+    const uint8_t* st = fdt + off_struct;
+    const uint8_t* str = fdt + off_strings;
+    uint32_t pos = 0;
+    while (pos + 4 <= size_struct) {
+        uint32_t tok = bt_be32(st + pos);
+        pos += 4;
+        if (tok == 1) {
+            while (pos < size_struct && st[pos] != 0)
+                pos++;
+            if (pos >= size_struct)
+                return NULL;
+            pos++;
+            pos = (pos + 3u) & ~3u;
+        } else if (tok == 2 || tok == 4) {
+            continue;
+        } else if (tok == 3) {
+            if (pos + 8 > size_struct)
+                return NULL;
+            uint32_t plen = bt_be32(st + pos);
+            uint32_t nameoff = bt_be32(st + pos + 4);
+            pos += 8;
+            if (plen > size_struct - pos)
+                return NULL;
+            const uint8_t* data = st + pos;
+            pos = (pos + plen + 3u) & ~3u;
+            if (pos > size_struct)
+                return NULL;
+            if (nameoff >= size_strings)
+                continue;
+            const uint8_t* nm = str + nameoff;
+            uint32_t nrem = size_strings - nameoff;
+            if (!fdt_name_eq(nm, nrem, "bluetooth-taurus-calibration-bf") &&
+                    !fdt_name_eq(nm, nrem, "brcm,taurus-bf-cal-blob"))
+                continue;
+            if (plen < 4 || plen > 32768 || data[0] != 'B' ||
+                    data[1] != 'L' || data[2] != 'O' || data[3] != 'B')
+                continue;
+            uint8_t* copy = (uint8_t*)malloc(plen);
+            if (!copy)
+                return NULL;
+            memcpy(copy, data, plen);
+            *out_len = plen;
+            return copy;
+        } else if (tok == 9) {
+            break;
+        } else {
+            break;
+        }
+    }
+    return NULL;
+}
+
 static int send_calibration(void) {
     uint32_t len = 0;
-    uint8_t* cal = (uint8_t*)load_file(
-            "/etc/firmware/brcm/brcmbt4388c2-btbf-cal.bin", &len);
+    uint8_t* cal = bt_calibration_from_dtb(&len);
+    if (cal)
+        slog("m4bt: calibration from DTB %u bytes\n", len);
+    else
+        cal = (uint8_t*)load_file(
+                "/etc/firmware/brcm/brcmbt4388c2-btbf-cal.bin", &len);
     if (!cal) {
         slog("m4bt: calibration missing\n");
         return -1;
@@ -1265,7 +1405,7 @@ static int send_ptb(void) {
     }
     free(ptb);
     slog("m4bt: ptb %u bytes %u chunks last=%d\n", len, blocks, last);
-    return 0;
+    return last == 0 ? 0 : -1;
 }
 
 int bsp_bt_hci_setup(void) {
@@ -1273,28 +1413,30 @@ int bsp_bt_hci_setup(void) {
         return -1;
     if (send_calibration() != 0)
         return -1;
-    (void)send_ptb();
+    if (send_ptb() != 0)
+        return -1;
 
     uint8_t resp[16] = {0};
     uint32_t rlen = 0;
     int st = hci_sync_command(0x1009, 0, 0, resp, sizeof(resp), &rlen, 1000);
     slog("m4bt: read bdaddr st=%d len=%u\n", st, rlen);
-    if (st == 0 && rlen >= 6) {
-        bool invalid = (resp[0] == 0x93 && resp[1] == 0x76 &&
+    bool invalid = (st != 0 || rlen < 6);
+    if (!invalid) {
+        invalid = (resp[0] == 0x93 && resp[1] == 0x76 &&
                 resp[2] == 0x00 && resp[4] == 0x88 && resp[5] == 0x43);
-        if (invalid) {
-            uint8_t mac[6] = {0};
-            if (bt_mac_platform(mac)) {
-                int wst = hci_sync_command(0xfc01, mac, 6, 0, 0, 0, 1000);
-                slog("m4bt: write bdaddr %02x:%02x:%02x:%02x:%02x:%02x st=%d\n",
-                        mac[5], mac[4], mac[3], mac[2], mac[1], mac[0], wst);
-            } else {
-                slog("m4bt: invalid bdaddr and no platform bt_mac\n");
-            }
+    }
+    if (invalid) {
+        uint8_t mac[6] = {0};
+        if (bt_mac_platform(mac)) {
+            int wst = hci_sync_command(0xfc01, mac, 6, 0, 0, 0, 1000);
+            slog("m4bt: write bdaddr %02x:%02x:%02x:%02x:%02x:%02x st=%d\n",
+                    mac[5], mac[4], mac[3], mac[2], mac[1], mac[0], wst);
         } else {
-            slog("m4bt: controller bdaddr %02x:%02x:%02x:%02x:%02x:%02x\n",
-                    resp[5], resp[4], resp[3], resp[2], resp[1], resp[0]);
+            slog("m4bt: invalid bdaddr and no platform bt_mac\n");
         }
+    } else {
+        slog("m4bt: controller bdaddr %02x:%02x:%02x:%02x:%02x:%02x\n",
+                resp[5], resp[4], resp[3], resp[2], resp[1], resp[0]);
     }
     return 0;
 }

@@ -18,6 +18,7 @@
 #include <ewoksys/syscall.h>
 #include <pthread.h>
 #include <unistd.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +33,9 @@ int32_t bsp_g2d_clean(uint32_t* argb, ewokos_addr_t argb_phy,
 		int32_t argb_w, int32_t argb_h,
 		int32_t x, int32_t y, int32_t w, int32_t h, uint32_t color);
 
+#ifndef G2D_PACK_ROWS
+#define G2D_PACK_ROWS 4
+#endif
 static pthread_mutex_t g_g2d_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_g2d_state; /* 0 = unprobed, 1 = ready, -1 = unavailable */
 
@@ -62,6 +66,37 @@ void bsp_m4_gpu_unlock(void) {
 	pthread_mutex_unlock(&g_g2d_lock);
 }
 
+
+struct g2d_vec_params {
+	uint32_t src_base, src_stride, dst_base, dst_stride;
+	uint32_t sx, sy, dx, dy, w, h, mode, color;
+};
+
+static int g2d_vec_copy_ok(int src_base, int src_stride, int sx, int sy,
+		int dst_base, int dst_stride, int dx, int dy, int w, int h) {
+	return (w & 3) == 0 && (h & 3) == 0 &&
+		(src_stride & 3) == 0 && (dst_stride & 3) == 0 &&
+		((src_base + sy * src_stride + sx) & 3) == 0 &&
+		((dst_base + dy * dst_stride + dx) & 3) == 0;
+}
+
+static int g2d_vec_fill_ok(int dst_base, int dst_stride, int dx, int dy,
+		int w, int h) {
+	return (w & 3) == 0 && (h & 3) == 0 && (dst_stride & 3) == 0 &&
+		((dst_base + dy * dst_stride + dx) & 3) == 0;
+}
+
+static struct g2d_vec_params g2d_vec_copy_params(int src_base, int src_stride,
+		int sx, int sy, int dst_base, int dst_stride, int dx, int dy,
+		int w, int h) {
+	struct g2d_vec_params v = {
+		(uint32_t)src_base, (uint32_t)src_stride,
+		(uint32_t)dst_base, (uint32_t)dst_stride,
+		(uint32_t)sx, (uint32_t)sy, (uint32_t)dx, (uint32_t)dy,
+		(uint32_t)w, (uint32_t)h, 0u, 0u
+	};
+	return v;
+}
 static int32_t g2d_result(int rc) {
 	if(rc == AGX_OK)
 		return G2D_OK;
@@ -143,7 +178,19 @@ static int32_t g2d_fill_raw(uint32_t* argb, ewokos_addr_t argb_phy,
 		.w = (uint32_t)w, .h = (uint32_t)h,
 		.color = color
 	};
-	rc = agx_dispatch(shader, &p, sizeof(p), (uint32_t)w, (uint32_t)h, 1);
+	if(shader == AGX_SHADER_FILL_ALPHA && ((color >> 24) & 0xffu) == 0xffu &&
+			g2d_vec_fill_ok(base, argb_w, x, y, w, h)) {
+		struct g2d_vec_params v = {
+			0u, 0u, (uint32_t)base, (uint32_t)argb_w,
+			0u, 0u, (uint32_t)x, (uint32_t)y,
+			(uint32_t)w, (uint32_t)h, 1u, color
+		};
+		rc = agx_dispatch(AGX_SHADER_COPY_VEC, &v, sizeof(v),
+				(uint32_t)(w / 4), (uint32_t)(h / 4), 1);
+	} else {
+		rc = agx_dispatch(shader, &p, sizeof(p), (uint32_t)w,
+				(uint32_t)((h + G2D_PACK_ROWS - 1) / G2D_PACK_ROWS), 1);
+	}
 	pthread_mutex_unlock(&g_g2d_lock);
 	return g2d_result(rc);
 }
@@ -1500,7 +1547,7 @@ static int32_t g2d_fill_solid(uint32_t* argb, ewokos_addr_t argb_phy,
 		.dx = (uint32_t)x, .dy = (uint32_t)y
 	};
 	rc = agx_dispatch(AGX_SHADER_SCALE, &p, sizeof(p),
-			(uint32_t)w, (uint32_t)h, 1);
+			(uint32_t)w, (uint32_t)((h + G2D_PACK_ROWS - 1) / G2D_PACK_ROWS), 1);
 	pthread_mutex_unlock(&g_g2d_lock);
 	return g2d_result(rc);
 }
@@ -1517,6 +1564,9 @@ int32_t bsp_g2d_fill(uint32_t* argb, ewokos_addr_t argb_phy,
 int32_t bsp_g2d_clean(uint32_t* argb, ewokos_addr_t argb_phy,
 		int32_t argb_w, int32_t argb_h,
 		int32_t x, int32_t y, int32_t w, int32_t h, uint32_t color) {
+	if(((color >> 24) & 0xffu) == 0xffu)
+		return g2d_fill_raw(argb, argb_phy, argb_w, argb_h, x, y, w, h,
+				color, AGX_SHADER_FILL_ALPHA);
 	return g2d_fill_solid(argb, argb_phy, argb_w, argb_h, x, y, w, h, color);
 }
 
@@ -1658,7 +1708,7 @@ static int32_t g2d_blt_common(uint32_t* argb_src, ewokos_addr_t src_phy,
 				.alpha = ga
 			};
 			rc = agx_dispatch(AGX_SHADER_SCALE_ALPHA, &p, sizeof(p),
-					(uint32_t)dw, (uint32_t)dh, 1);
+					(uint32_t)dw, (uint32_t)((dh + G2D_PACK_ROWS - 1) / G2D_PACK_ROWS), 1);
 		} else {
 			struct agx_scale_params p = {
 				.src_base = (uint32_t)(sb + sy * src_w + sx),
@@ -1670,7 +1720,7 @@ static int32_t g2d_blt_common(uint32_t* argb_src, ewokos_addr_t src_phy,
 				.dx = (uint32_t)dx, .dy = (uint32_t)dy
 			};
 			rc = agx_dispatch(AGX_SHADER_SCALE, &p, sizeof(p),
-					(uint32_t)dw, (uint32_t)dh, 1);
+					(uint32_t)dw, (uint32_t)((dh + G2D_PACK_ROWS - 1) / G2D_PACK_ROWS), 1);
 		}
 	}
 	else {
@@ -1687,7 +1737,15 @@ static int32_t g2d_blt_common(uint32_t* argb_src, ewokos_addr_t src_phy,
 			.w = (uint32_t)dw, .h = (uint32_t)dh,
 			.alpha = ga
 		};
-		rc = agx_dispatch(shader, &p, sizeof(p), (uint32_t)dw, (uint32_t)dh, 1);
+		if(shader == AGX_SHADER_COPY && g2d_vec_copy_ok(sb, src_w, sx, sy,
+				db, dst_w, dx, dy, dw, dh)) {
+			struct g2d_vec_params v = g2d_vec_copy_params(sb, src_w, sx, sy,
+					db, dst_w, dx, dy, dw, dh);
+			rc = agx_dispatch(AGX_SHADER_COPY_VEC, &v, sizeof(v),
+				(uint32_t)(dw / 4), (uint32_t)(dh / 4), 1);
+		} else
+			rc = agx_dispatch(shader, &p, sizeof(p), (uint32_t)dw,
+				(uint32_t)((dh + G2D_PACK_ROWS - 1) / G2D_PACK_ROWS), 1);
 	}
 	pthread_mutex_unlock(&g_g2d_lock);
 	return g2d_result(rc);
@@ -1768,8 +1826,15 @@ int32_t bsp_g2d_blt_phy(uint32_t* argb_src, ewokos_addr_t src_phy,
 		.w = (uint32_t)dw, .h = (uint32_t)dh,
 		.alpha = 0xffu
 	};
-	rc = agx_dispatch(AGX_SHADER_COPY, &p, sizeof(p),
-			(uint32_t)dw, (uint32_t)dh, 1);
+	if(g2d_vec_copy_ok(sb, src_w, sx, sy, db, (int32_t)(dst_pitch / 4u),
+			dx, dy, dw, dh)) {
+		struct g2d_vec_params v = g2d_vec_copy_params(sb, src_w, sx, sy,
+				db, (int32_t)(dst_pitch / 4u), dx, dy, dw, dh);
+		rc = agx_dispatch(AGX_SHADER_COPY_VEC, &v, sizeof(v),
+				(uint32_t)(dw / 4), (uint32_t)(dh / 4), 1);
+	} else
+		rc = agx_dispatch(AGX_SHADER_COPY, &p, sizeof(p),
+				(uint32_t)dw, (uint32_t)((dh + G2D_PACK_ROWS - 1) / G2D_PACK_ROWS), 1);
 	pthread_mutex_unlock(&g_g2d_lock);
 	return g2d_result(rc);
 }
@@ -1876,17 +1941,38 @@ int32_t bsp_g2d_scale_to(uint32_t* argb_src, ewokos_addr_t src_phy,
 		pthread_mutex_unlock(&g_g2d_lock);
 		return G2D_ERR_FAILED;
 	}
-	struct agx_scale_params p = {
-		.src_base = (uint32_t)sb,
-		.src_stride = (uint32_t)src_w,
-		.dst_base = (uint32_t)db,
-		.dst_stride = (uint32_t)dst_w,
-		.pu = pu, .pv = pv,
-		.w = (uint32_t)dst_w, .h = (uint32_t)dst_h,
-		.dx = 0, .dy = 0
-	};
-	rc = agx_dispatch(AGX_SHADER_SCALE, &p, sizeof(p),
-			(uint32_t)dst_w, (uint32_t)dst_h, 1);
+	if(src_w == dst_w && src_h == dst_h) {
+		struct agx_blt_params cp = {
+			.src_base = (uint32_t)sb,
+			.src_stride = (uint32_t)src_w,
+			.dst_base = (uint32_t)db,
+			.dst_stride = (uint32_t)dst_w,
+			.sx = 0, .sy = 0, .dx = 0, .dy = 0,
+			.w = (uint32_t)dst_w, .h = (uint32_t)dst_h,
+			.alpha = 0xffu
+		};
+		if(g2d_vec_copy_ok(sb, src_w, 0, 0, db, dst_w, 0, 0, dst_w, dst_h)) {
+			struct g2d_vec_params v = g2d_vec_copy_params(sb, src_w, 0, 0,
+					db, dst_w, 0, 0, dst_w, dst_h);
+			rc = agx_dispatch(AGX_SHADER_COPY_VEC, &v, sizeof(v),
+					(uint32_t)(dst_w / 4), (uint32_t)(dst_h / 4), 1);
+		} else
+			rc = agx_dispatch(AGX_SHADER_COPY, &cp, sizeof(cp),
+					(uint32_t)dst_w,
+					(uint32_t)((dst_h + G2D_PACK_ROWS - 1) / G2D_PACK_ROWS), 1);
+	} else {
+		struct agx_scale_params p = {
+			.src_base = (uint32_t)sb,
+			.src_stride = (uint32_t)src_w,
+			.dst_base = (uint32_t)db,
+			.dst_stride = (uint32_t)dst_w,
+			.pu = pu, .pv = pv,
+			.w = (uint32_t)dst_w, .h = (uint32_t)dst_h,
+			.dx = 0, .dy = 0
+		};
+		rc = agx_dispatch(AGX_SHADER_SCALE, &p, sizeof(p),
+				(uint32_t)dst_w, (uint32_t)((dst_h + G2D_PACK_ROWS - 1) / G2D_PACK_ROWS), 1);
+	}
 	pthread_mutex_unlock(&g_g2d_lock);
 	return g2d_result(rc);
 }

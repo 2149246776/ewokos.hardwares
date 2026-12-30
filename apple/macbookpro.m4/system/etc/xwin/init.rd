@@ -29,6 +29,13 @@
 @/bin/ipcserv /drivers/macbookpro.m4/usbhostd /dev/usb0
 @/bin/ipcserv /drivers/macbookpro.m4/hid_keybd /dev/keyb0 /dev/usb0
 @/bin/ipcserv /drivers/macbookpro.m4/hid_moused /dev/mouse0 /dev/usb0
+# Built-in Apple keyboard / Force Touch trackpad over DockChannel MTP.
+@/bin/ipcserv /drivers/macbookpro.m4/mtphid /dev/mtphid0
+@/bin/ipcserv /drivers/macbookpro.m4/hid_keybd /dev/keyb2 /dev/mtphid0
+@/bin/ipcserv /drivers/macbookpro.m4/hid_moused /dev/mouse2 /dev/mtphid0
+@/bin/ipcserv /drivers/macbookpro.m4/hid_touchpadd /dev/touchpad0 /dev/mtphid0
+# Keyboard backlight (fpwm1 channel 0).
+@/bin/ipcserv /drivers/macbookpro.m4/kbdlightd /dev/kbdlight0
 # Built-in BCM4388 PCIe Bluetooth HCI transport + HID consumers.
 @/bin/ipcserv /drivers/macbookpro.m4/btd /dev/bt0
 @/bin/ipcserv /drivers/macbookpro.m4/hid_moused /dev/mouse1 /dev/bt0 bt
@@ -38,8 +45,11 @@
 @/bin/ipcserv /drivers/xserverd /dev/x
 @/bin/bgrun /sbin/x/xmouse /dev/mouse0
 @/bin/bgrun /sbin/x/xmouse /dev/mouse1
+@/bin/bgrun /sbin/x/xmouse /dev/mouse2
 @/bin/bgrun /sbin/x/xim_none /dev/keyb0
 @/bin/bgrun /sbin/x/xim_none /dev/keyb1
+@/bin/bgrun /sbin/x/xim_none /dev/keyb2
+@/bin/bgrun /sbin/x/xtouch -m /dev/touchpad0
 # Remote VNC input: /dev/vnc doubles as a mouse + keyboard device.
 @/bin/bgrun /sbin/x/xmouse /dev/vnc
 @/bin/bgrun /sbin/x/xim_none /dev/vnc

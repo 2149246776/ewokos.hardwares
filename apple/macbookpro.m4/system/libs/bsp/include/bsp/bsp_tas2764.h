@@ -22,6 +22,8 @@ int bsp_tas2764_set_volume(uint8_t dvc);
 int bsp_tas2764_configure_48k(void);
 int bsp_tas2764_read_faults(uint8_t latched[6]);
 int bsp_tas2764_clear_faults(void);
+int bsp_tas2764_group_fail(void);
+int bsp_tas2764_group_failed(void);
 
 #ifdef __cplusplus
 }

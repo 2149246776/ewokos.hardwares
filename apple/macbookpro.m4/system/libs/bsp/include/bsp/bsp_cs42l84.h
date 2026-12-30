@@ -26,6 +26,11 @@ int bsp_cs42l84_unmute_48k(void);
 int bsp_cs42l84_unmute_rate(uint32_t rate);
 int bsp_cs42l84_mute(void);
 int bsp_cs42l84_set_dac_volume(uint16_t code);
+/* Remote headset button edges (CS42L84 REMOTE_BUTTON_STATUS1 / short key). */
+#define BSP_CS42L84_BTN_PLAYPAUSE 1
+#define BSP_CS42L84_BTN_VOL_DOWN  2
+#define BSP_CS42L84_BTN_VOL_UP    4
+int bsp_cs42l84_remote_poll(void);
 
 #ifdef __cplusplus
 }

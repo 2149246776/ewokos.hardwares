@@ -1,5 +1,5 @@
 /*
- * bsp_usbc.c - M4 back USB-C port bring-up (SN201202X + ATC0/1/3 + DWC3).
+ * bsp_usbc.c - J604 USB-C port bring-up (SN201202X + ATC0/1/3 + DWC3).
  */
 #include <bsp/bsp_usbc.h>
 #include <bsp/dwc3.h>
@@ -102,18 +102,16 @@ void bsp_usbc_poll(void) {
             continue;
         int host = (st.status & BSP_USBPD_STATUS_DATAROLE) != 0;
         if (!host && !_role_swap_tried[p]) {
+            _role_swap_tried[p] = true;
             int r = bsp_usbpd_set_data_role(st.usid, 1);
             slog("usbc: %s host role swap rc=%d\n", st.label, r);
-            if (r == 0) {
-                _role_swap_tried[p] = true;
+            if (r == 0)
                 host = 1;
-            }
         }
         if (!(st.status & BSP_USBPD_STATUS_PORTROLE) && !_power_swap_tried[p]) {
+            _power_swap_tried[p] = true;
             int r = bsp_usbpd_set_power_role(st.usid, 1);
             slog("usbc: %s source role swap rc=%d\n", st.label, r);
-            if (r == 0)
-                _power_swap_tried[p] = true;
         }
         if (host && !_usbw_sent[p]) {
             int r = bsp_usbpd_usbw(st.usid, 0x00);

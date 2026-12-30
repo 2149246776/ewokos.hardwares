@@ -13,17 +13,23 @@
 #include <ewoksys/syscall.h>
 #include <string.h>
 
+#define I2C0_PHYS   0x3ad010000ULL
 #define I2C1_PHYS   0x3ad014000ULL
 #define I2C3_PHYS   0x3ad01c000ULL
+#define I2C4_PHYS   0x3ad020000ULL
 #define I2C_SIZE    0x4000u
 #define I2C1_VA     0x5e000000ULL
 #define I2C3_VA     0x5e004000ULL
+#define I2C0_VA     0x5e00c000ULL
+#define I2C4_VA     0x5e010000ULL
 
 #define PMGR0_PHYS  0x380700000ULL
 #define PMGR0_SIZE  0x14000u
 #define PMGR0_VA    0x5e008000ULL
+#define PMGR_I2C0   0x288u
 #define PMGR_I2C1   0x290u
 #define PMGR_I2C3   0x2a0u
+#define PMGR_I2C4   0x2a8u
 
 #define REG_MTXFIFO 0x00u
 #define REG_MRXFIFO 0x04u
@@ -61,16 +67,35 @@
 #define I2C_TIMEOUT_NS 100000000ULL
 #define I2C_POLL_NS    10000ULL
 
-/* Pinmux for i2c1 (pins 0x6a/0x69) and i2c3 (0x2a/0x29) on AP/SIO bank 3. */
+/* Pinmux for i2c0 (104/103), i2c1 (0x6a/0x69=106/105), i2c3 (0x2a/0x29=42/41),
+ * i2c4 (108/107) on AP bank 3. */
 #define PIN_BASE_BANK3 107
+#define PIN_I2C0_SDA   (PIN_BASE_BANK3 + 104)
+#define PIN_I2C0_SCL   (PIN_BASE_BANK3 + 103)
 #define PIN_I2C1_SDA   (PIN_BASE_BANK3 + 0x6a)
 #define PIN_I2C1_SCL   (PIN_BASE_BANK3 + 0x69)
 #define PIN_I2C3_SDA   (PIN_BASE_BANK3 + 0x2a)
 #define PIN_I2C3_SCL   (PIN_BASE_BANK3 + 0x29)
+#define PIN_I2C4_SDA   (PIN_BASE_BANK3 + 108)
+#define PIN_I2C4_SCL   (PIN_BASE_BANK3 + 107)
 
 static volatile uint8_t* g_pmgr;
 static int g_pmgr_mapped;
-static int g_i2c_inited[2];
+static int g_i2c_inited[4];
+
+struct i2c_bus_desc {
+    uint64_t phys;
+    uint64_t va;
+    uint32_t pmoff;
+    uint8_t sda;
+    uint8_t scl;
+};
+static const struct i2c_bus_desc g_i2c_buses[4] = {
+    { I2C1_PHYS, I2C1_VA, PMGR_I2C1, PIN_I2C1_SDA, PIN_I2C1_SCL },
+    { I2C3_PHYS, I2C3_VA, PMGR_I2C3, PIN_I2C3_SDA, PIN_I2C3_SCL },
+    { I2C0_PHYS, I2C0_VA, PMGR_I2C0, PIN_I2C0_SDA, PIN_I2C0_SCL },
+    { I2C4_PHYS, I2C4_VA, PMGR_I2C4, PIN_I2C4_SDA, PIN_I2C4_SCL },
+};
 
 static inline uint64_t now_ns(void) {
     uint64_t t = 0;
@@ -181,6 +206,8 @@ int bsp_i2c_transfer(bsp_i2c_t* bus, uint8_t addr7,
         uint8_t* rbuf, uint32_t rlen) {
     if (!bus || !bus->ready || (wlen && !wbuf) || (rlen && !rbuf))
         return -1;
+    if (!wlen && !rlen)
+        return 0;
     if (rlen > 0xff || wlen > 0xff)
         return -2;
     int ret = pasemi_clear(bus);
@@ -219,30 +246,23 @@ int bsp_i2c_transfer(bsp_i2c_t* bus, uint8_t addr7,
 }
 
 int bsp_i2c_init(bsp_i2c_t* bus, int index) {
-    if (!bus || (index != 0 && index != 1))
+    if (!bus || index < 0 || index >= 4)
         return -1;
     memset(bus, 0, sizeof(*bus));
-    uint64_t phys = index == 0 ? I2C1_PHYS : I2C3_PHYS;
-    uint64_t va = index == 0 ? I2C1_VA : I2C3_VA;
-    uint32_t pmoff = index == 0 ? PMGR_I2C1 : PMGR_I2C3;
+    const struct i2c_bus_desc* d = &g_i2c_buses[index];
 
     bsp_gpio_init();
-    if (index == 0) {
-        bsp_gpio_set_func(PIN_I2C1_SDA, 1);
-        bsp_gpio_set_func(PIN_I2C1_SCL, 1);
-    } else {
-        bsp_gpio_set_func(PIN_I2C3_SDA, 1);
-        bsp_gpio_set_func(PIN_I2C3_SCL, 1);
-    }
-    if (pmgr_on(pmoff) != 0) {
+    bsp_gpio_set_func(d->sda, 1);
+    bsp_gpio_set_func(d->scl, 1);
+    if (pmgr_on(d->pmoff) != 0) {
         klog("i2c: pmgr power-on failed idx=%d\n", index);
         return -2;
     }
-    if (syscall3(SYS_MEM_MAP, va, phys, I2C_SIZE) != va) {
+    if (syscall3(SYS_MEM_MAP, d->va, d->phys, I2C_SIZE) != d->va) {
         klog("i2c: mmio map failed idx=%d\n", index);
         return -3;
     }
-    bus->regs = (volatile uint8_t*)va;
+    bus->regs = (volatile uint8_t*)d->va;
     bus->clk_div = (I2C_REF_HZ + 16u * I2C_BUS_HZ - 1u) / (16u * I2C_BUS_HZ);
     if (bus->clk_div < 4)
         bus->clk_div = 4;
@@ -277,7 +297,7 @@ int bsp_i2c_reg8_read(bsp_i2c_t* bus, uint8_t addr7, uint8_t reg,
 int bsp_i2c_reg8_write(bsp_i2c_t* bus, uint8_t addr7, uint8_t reg,
         const uint8_t* buf, uint32_t len) {
     uint8_t tmp[64];
-    if (!buf || !len || len + 1 > sizeof(tmp))
+    if (!buf || !len || len > sizeof(tmp) - 1)
         return -1;
     tmp[0] = reg;
     memcpy(&tmp[1], buf, len);
@@ -309,7 +329,7 @@ int bsp_i2c_reg16_read(bsp_i2c_t* bus, uint8_t addr7, uint16_t reg,
 int bsp_i2c_reg16_write(bsp_i2c_t* bus, uint8_t addr7, uint16_t reg,
         const uint8_t* buf, uint32_t len) {
     uint8_t tmp[64];
-    if (!buf || !len || len + 2 > sizeof(tmp))
+    if (!buf || !len || len > sizeof(tmp) - 2)
         return -1;
     tmp[0] = (uint8_t)(reg >> 8);
     tmp[1] = (uint8_t)reg;

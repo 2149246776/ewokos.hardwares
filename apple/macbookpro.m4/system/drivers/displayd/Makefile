@@ -15,7 +15,7 @@ SRCS = displayd.c m4_plat.c m4_dart.c adt_stub.c kboot_stub.c pmgr_stub.c \
 OBJS = $(patsubst %.c,$(ARCH)/%.o,$(SRCS))
 TASK = $(TARGET_DIR)/drivers/$(HW)/displayd
 
-$(TASK): $(OBJS) $(BUILD_DIR)/lib/libewoksys.a $(BUILD_DIR)/lib/libdisplayd.a $(BUILD_DIR)/lib/libgraph.a
+$(TASK): $(OBJS) $(BUILD_DIR)/lib/libewoksys.a $(BUILD_DIR)/lib/libdisplayd.a $(BUILD_DIR)/lib/libgraph.a $(BUILD_DIR)/lib/libbsp.a
 	$(LD) -Ttext=100 $(OBJS) -o $(TASK) $(LDFLAGS) -ldisplayd $(EWOK_LIB_GRAPH) -ltinyjson $(EWOK_LIBC)
 
 $(ARCH)/%.o: %.c

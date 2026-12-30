@@ -247,10 +247,10 @@ int dcp_ib_set_surface(dcp_iboot_if_t *iboot, dcp_layer_t *layer)
 
 int dcp_ib_set_power(dcp_iboot_if_t *iboot, bool power)
 {
-    u32 *pwr = (void *)iboot->txcmd.payload;
-    *pwr = power;
+    u8 *pwr = (void *)iboot->txcmd.payload;
+    *pwr = power ? 1 : 0;
 
-    return dcp_ib_cmd(iboot, IBOOT_SET_POWER, 1);
+    return dcp_ib_cmd(iboot, IBOOT_SET_POWER, sizeof(*pwr));
 }
 
 int dcp_ib_get_hpd(dcp_iboot_if_t *iboot, int *timing_cnt, int *color_cnt)

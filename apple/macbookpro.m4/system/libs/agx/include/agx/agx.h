@@ -45,6 +45,8 @@ enum {
 #define AGX_SHADER_RASTER_TEXCOL  13
 #define AGX_SHADER_CLEAR2     14
 #define AGX_SHADER_COPY_W30R  15
+/* slot 15 repurposed: 4x4 uvec4 copy for aligned 4-multiple blits */
+#define AGX_SHADER_COPY_VEC   15
 #define AGX_SHADER_COUNT      16
 /* Fused geometry kernels appended to the generated descriptor table. */
 #define AGX_SHADER_FUSED_COLOR 35

@@ -3,9 +3,11 @@
 WiFi、蓝牙与 AVD 固件体积较大且包含版权/设备个体校准数据，不纳入 git。`firmware/` 目录由 `.gitignore` 忽略，需要在本机按本文准备。构建 `system` 时会把：
 
 - `firmware/brcm/*` 安装到 rootfs 的 `/etc/firmware/brcm/`
-- `firmware/apple/avd-fw-v5-t1.bin` 安装到 `/usr/lib/firmware/apple/`
+- `firmware/apple/avd-fw-v5-t1.bin` 与 `firmware/apple/tpmtfw-j604.bin` 安装到 `/usr/lib/firmware/apple/`
 
 缺少 firmware 时 `make -C hardwares/apple/macbookpro.m4/system desktop` 会直接报错并提示本文。
+
+内建键盘与 MTP 协处理器由 iBoot 预加载的 `J604_MtpFirmware.im4p`、`J604_InputDevice.im4p` 支持（设备树 `iop-mtp-nub` 标记 `pre-loaded` 与 `no-firmware-service`），这些 `.im4p` 不进入 rootfs；`mtphid` 在启动后接管 MTP ASC 与 DockChannel FIFO。内建触控板（multi-touch 接口）不同：它需要主机把 `J604_Multitouch.im4p` 转换成的 `tpmtfw-j604.bin` 上传到 MTP，再按 power method 2 驱动 SMC `gP1c` 的 AFE reset，固件才会就绪并发送触控报告。
 
 J604（MacBook Pro 14 英寸 M4）的无线模块为 BCM4388C2 的 `guam` 变体（Gravity `J604` profile 指定 `radio: BroadcomRadioFirmware(module: "guam")`，与 26.6.2 restore 映像内容一致）；板级驱动按 `guam` 文件名加载。蓝牙模块有 AMKOR（`-a`）与 USI（`-u`）两种，驱动按 `guam-a` → `guam-u` 顺序回退加载。
 
@@ -14,7 +16,8 @@ J604（MacBook Pro 14 英寸 M4）的无线模块为 BCM4388C2 的 `guam` 变体
 ```text
 hardwares/apple/macbookpro.m4/firmware/
 ├── apple/
-│   └── avd-fw-v5-t1.bin
+│   ├── avd-fw-v5-t1.bin
+│   └── tpmtfw-j604.bin
 └── brcm/
     ├── brcmfmac4388c2-pcie.apple,guam.bin
     ├── brcmfmac4388c2-pcie.apple,guam.sig
@@ -85,7 +88,7 @@ cp "$BLU/BCM4388C2_Finalv1_PCIE_macOS_Willamette_Guam_CLPC_3ANT_OS_USI_K_R_20240
 
 ## 3. 蓝牙 BTBF 校准（从本机设备树提取）
 
-`brcmbt4388c2-btbf-cal.bin` 是每台机器独立的蓝牙波束成形校准（BTBF，`BLOB` 头），不能跨机复制。J604 的校准**不在** `FactoryData` 的 `BWCl-guam-*` 文件中（FactoryData 只有 `fCfg`/`dCfg`/`ADCL` 等文件，无 `BWCl`；Gravity `J604` profile 也未启用 `collectFactoryCalibration`），而是由设备树 `bluetooth` 节点的 `bluetooth-taurus-calibration-bf` 属性提供（对应 Linux `brcm,taurus-bf-cal-blob`）。
+`brcmbt4388c2-btbf-cal.bin` 是每台机器独立的蓝牙波束成形校准（BTBF，`BLOB` 头），不能跨机复制。J604 的校准**不在** `FactoryData` 的 `BWCl-guam-*` 文件中（FactoryData 只有 `fCfg`/`dCfg`/`ADCL` 等文件，无 `BWCl`；Gravity `J604` profile 也未启用 `collectFactoryCalibration`），而是由设备树 `bluetooth` 节点的 `bluetooth-taurus-calibration-bf` 属性提供（对应 Linux `brcm,taurus-bf-cal-blob`）。板级 `bsp_bt.c` 启动时会优先从内核传入的运行时 FDT 中直接读取该属性（同时匹配两种属性名并校验 `BLOB` 头），成功时不再需要文件；仅在 FDT 不可用或属性缺失/无效时才回退读取下述文件。
 
 在目标机 macOS 上用下列脚本提取（不需要额外 Python 包）：
 
@@ -144,7 +147,33 @@ cp "$(find build -name avd-fw-v5-t1.bin | head -1)" \
   /path/to/ewokos/hardwares/apple/macbookpro.m4/firmware/apple/avd-fw-v5-t1.bin
 ```
 
-## 5. 校验与重建 rootfs
+## 5. 触控板固件（从本机 macOS 提取并转换）
+
+触控板固件来自本机 macOS 的 `J604_Multitouch.im4p`（IM4P 负载名 `mtfw`，内容为带 `C1FD`/`C1FE` 触控板条目的 XML plist）。该 `.im4p` 是带 Apple 设备固件内容的文件，不纳入 git；请从目标机 macOS 的 Preboot restore 目录提取：
+
+```bash
+# 在目标机 macOS 上执行，按实际 UUID 定位
+find /System/Volumes/Preboot -name J604_Multitouch.im4p 2>/dev/null
+cp /System/Volumes/Preboot/<UUID>/restore/Firmware/J604_Multitouch.im4p \
+  /tmp/J604_Multitouch.im4p
+```
+
+将 `J604_Multitouch.im4p` 拷到开发机后，使用板级转换脚本生成 HIDF 包装的 `tpmtfw-j604.bin`（解析 plist 的 `ID`/`IDREF`，按 CBOR-like 编码写入 `HIDF` 32 字节头，`iface_offset` 指向 `bInterfaceNumber` 占位字节）：
+
+```bash
+python3 tools/firmware/convert_tpfw.py /path/to/J604_Multitouch.im4p \
+  hardwares/apple/macbookpro.m4/firmware/apple/tpmtfw-j604.bin
+```
+
+脚本需要 macOS 的 `libcompression`（用于 IM4P LZFSE 解压）与 Python 3。构建 `system` 时 `tpmtfw-j604.bin` 会安装到 rootfs 的 `/usr/lib/firmware/apple/`，`mtphid` 通过 `/arm-io/dart-mtp` 映射 DMA 缓冲区并用 MTP 命令 `0x95` 上传，随后执行 power method 2 与 `gP1c` AFE reset 序列（gpio-macsmc `CMD_OUTPUT` 编码 assert `0x01000000`、release `0x01000001`；`mtphid` 接管 iBoot 运行态 MTP，不冷启动 ASC）。
+
+记录生成文件的校验值：
+
+```bash
+shasum -a 256 hardwares/apple/macbookpro.m4/firmware/apple/tpmtfw-j604.bin
+```
+
+## 6. 校验与重建 rootfs
 
 参考校验值（取自 26.6.2 / 25G83 恢复映像；BTBF 因机器而异，仅校验 `BLOB` 头和长度）：
 
@@ -176,6 +205,7 @@ make -C hardwares/apple/macbookpro.m4/system desktop -j1
 ```bash
 ls -l hardwares/apple/macbookpro.m4/system/build_aarch64/etc/firmware/brcm/
 ls -l hardwares/apple/macbookpro.m4/system/build_aarch64/usr/lib/firmware/apple/avd-fw-v5-t1.bin
+ls -l hardwares/apple/macbookpro.m4/system/build_aarch64/usr/lib/firmware/apple/tpmtfw-j604.bin
 ```
 
 > Wi-Fi 联网凭据由目标 rootfs 的 `/etc/wlan/network.json` 配置，仓库中保持空模板；固件获取不包含 Wi-Fi 账号或密码。

@@ -603,7 +603,19 @@ dptx_phy_t *dptx_phy_init(const char *phy_node, u32 dcp_index)
     phy->type = type;
     phy->dcp_index = dcp_index;
     if (type == DPTX_PHY_T8132_ATC) {
-        phy->atc_idx = (strstr(phy_node, "atc-phy1") || strstr(phy_node, "atcphy1")) ? 1u : 3u;
+        if (strstr(phy_node, "atc-phy0") || strstr(phy_node, "atcphy0"))
+            phy->atc_idx = 0u;
+        else if (strstr(phy_node, "atc-phy1") || strstr(phy_node, "atcphy1"))
+            phy->atc_idx = 1u;
+        else if (strstr(phy_node, "atc-phy2") || strstr(phy_node, "atcphy2"))
+            phy->atc_idx = 2u;
+        else if (strstr(phy_node, "atc-phy3") || strstr(phy_node, "atcphy3"))
+            phy->atc_idx = 3u;
+        else {
+            printf("DPtx-phy: unknown ATC phy node %s\n", phy_node);
+            free(phy);
+            return NULL;
+        }
         return phy;
     }
 

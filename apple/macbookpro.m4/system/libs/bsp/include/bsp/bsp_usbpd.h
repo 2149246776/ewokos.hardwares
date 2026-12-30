@@ -91,6 +91,8 @@ int bsp_usbpd_set_system_power_state(uint8_t usid, uint8_t state);
 int bsp_usbpd_usbw(uint8_t usid, uint8_t mode);
 int bsp_usbpd_wake(uint8_t usid);
 const char* bsp_usbpd_port_label(int index);
+int bsp_usbpd_magsafe_boot(void);
+int bsp_usbpd_magsafe_probe(bsp_usbpd_port_t* out);
 
 #ifdef __cplusplus
 }

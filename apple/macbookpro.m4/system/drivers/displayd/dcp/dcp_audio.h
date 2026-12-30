@@ -5,5 +5,6 @@
 
 int dcp_audio_probe(dcp_dev_t* dcp);
 void dcp_audio_shutdown(dcp_dev_t* dcp);
+void dcp_audio_reset_cookie(void);
 
 #endif

@@ -157,6 +157,9 @@ dart_dev_t* dart_init_adt(const char* path, int instance, int device, bool keep_
     } else if (strstr(path, "dart-aop")) {
         base = 0x390f00000ULL;
         size = 0x4000;
+    } else if (strstr(path, "dart-apcie2")) {
+        base = 0x492000000ULL;
+        size = 0x20000;
     } else if (strstr(path, "dart-sio")) {
         base = 0x3ad060000ULL;
         size = 0xc000;
@@ -177,6 +180,9 @@ dart_dev_t* dart_init_adt(const char* path, int instance, int device, bool keep_
         size = 0x20000;
     } else if (strstr(path, "dart-disp0")) {
         base = 0x30a300000ULL;
+        size = 0xc000;
+    } else if (strstr(path, "dart-mtp")) {
+        base = 0x394800000ULL;
         size = 0xc000;
     } else {
         printf("displayd: unknown dart path %s\n", path);

@@ -17,6 +17,10 @@ int bsp_aop_capture_stream_open(void);
 int bsp_aop_capture_stream_pop(uint8_t** period_ptr);
 void bsp_aop_capture_stream_close(void);
 uint32_t bsp_aop_capture_stream_period_bytes(void);
+int bsp_aop_hpai_capture_stream_open(void);
+int bsp_aop_hpai_capture_stream_pop(uint8_t** period_ptr);
+void bsp_aop_hpai_capture_stream_close(void);
+uint32_t bsp_aop_hpai_capture_stream_period_bytes(void);
 int bsp_aop_last_stage(void);
 
 /* Streaming PCM output (48 kHz, 32-bit slots; stereo for cout, 6 slots for spkr). */

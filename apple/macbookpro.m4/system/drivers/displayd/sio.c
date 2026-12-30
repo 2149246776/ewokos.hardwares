@@ -59,6 +59,7 @@ _Static_assert(sizeof(struct sio_coproc_desc) == SIO_DESC_SIZE, "SIO desc size")
 
 static volatile u8* g_regs;
 static rtkit_dev_t* g_rtk;
+static int g_ready;
 static dart_dev_t* g_dart;
 static iova_domain_t* g_iovad;
 static u32 g_tag;
@@ -78,6 +79,7 @@ static u32 g_dp_stage_rd;
 static u32 g_dp_stage_wr;
 static u32 g_dp_stage_used;
 static int g_dp_active;
+static unsigned int g_dp_ch = 0x66;
 static u32 g_dp_next_slot;
 static u32 g_dp_reports;
 static u32 g_dp_periods;
@@ -210,7 +212,7 @@ static int sio_map_reserved(void) {
 }
 
 int sio_probe(void) {
-    if (g_rtk)
+    if (g_ready)
         return 0;
     printf("sio: probe step1 pmgr\n");
     if (pmgr_adt_power_enable("sio_cpu") != 0) {
@@ -318,6 +320,7 @@ int sio_probe(void) {
     }
     printf("sio: DMA arrays published\n");
     usleep(100000);
+    g_ready = 1;
     return 0;
 }
 
@@ -409,21 +412,29 @@ int sio_dp_open(unsigned int ch) {
     }
     for (u32 i = 0; i < SIO_DP_PERIODS; i++) {
         if (sio_issue(ch, i) != 0) {
+            printf("sio: DP initial issue slot=%u failed, terminating\n", i);
+            (void)sio_call(SIO_MSG_TERMINATE, ch, 0, 0, SIO_MSG_ACK, NULL);
+            g_configured_ch = -1;
             pthread_mutex_unlock(&g_dp_lock);
             return -1;
         }
     }
+    g_dp_ch = ch;
     g_dp_active = 1;
-    printf("sio: DP stream opened periods=%u bytes=%u\n",
-            SIO_DP_PERIODS, SIO_DP_PERIOD_BYTES);
+    printf("sio: DP stream opened ch=0x%x periods=%u bytes=%u\n",
+            g_dp_ch, SIO_DP_PERIODS, SIO_DP_PERIOD_BYTES);
     pthread_mutex_unlock(&g_dp_lock);
     return 0;
 }
 
 int sio_dp_write(const void* data, unsigned int len) {
-    if (!g_dp_active || !data || !g_dp_stage)
+    if (!data)
         return -1;
     pthread_mutex_lock(&g_dp_lock);
+    if (!g_dp_active || !g_dp_stage) {
+        pthread_mutex_unlock(&g_dp_lock);
+        return -1;
+    }
     unsigned int avail = SIO_DP_STAGE_BYTES - g_dp_stage_used;
     if (len > avail)
         len = avail;
@@ -442,10 +453,8 @@ int sio_dp_write(const void* data, unsigned int len) {
 }
 
 int sio_dp_pending(void) {
-    if (!g_dp_active)
-        return 0;
     pthread_mutex_lock(&g_dp_lock);
-    int n = (int)g_dp_stage_used;
+    int n = g_dp_active ? (int)g_dp_stage_used : 0;
     pthread_mutex_unlock(&g_dp_lock);
     return n;
 }
@@ -466,13 +475,13 @@ int sio_dp_service(void) {
         u32 ep = (u32)FIELD_GET(SIO_MSG_EP, m.msg);
         if (type == SIO_MSG_REPORT && ep < 128) {
             g_reports[ep]++;
-            if (ep == 0x66)
+            if (ep == g_dp_ch)
                 g_dp_reports++;
         }
     }
     int done = 0;
-    while (g_reports[0x66] > 0 && g_dp_active) {
-        g_reports[0x66]--;
+    while (g_reports[g_dp_ch] > 0 && g_dp_active) {
+        g_reports[g_dp_ch]--;
         u32 slot = g_dp_next_slot;
         u8* dst = (u8*)g_pcm_bfr.bfr + slot * SIO_DP_PERIOD_BYTES;
         u32 got = dp_stage_take(dst, SIO_DP_PERIOD_BYTES);
@@ -483,7 +492,7 @@ int sio_dp_service(void) {
         if (got < SIO_DP_PERIOD_BYTES)
             memset(dst + got, 0, SIO_DP_PERIOD_BYTES - got);
         dma_wmb();
-        if (sio_issue(0x66, slot) != 0) {
+        if (sio_issue(g_dp_ch, slot) != 0) {
             printf("sio: DP reissue slot=%u failed\n", slot);
             break;
         }
@@ -503,7 +512,7 @@ int sio_dp_stop(void) {
         return 0;
     }
     g_dp_active = 0;
-    int r = sio_call(SIO_MSG_TERMINATE, 0x66, 0, 0, SIO_MSG_ACK, NULL);
+    int r = sio_call(SIO_MSG_TERMINATE, g_dp_ch, 0, 0, SIO_MSG_ACK, NULL);
     struct rtkit_message m;
     u64 dl = timeout_calculate(200000u);
     while (!timeout_expired(dl)) {
@@ -522,7 +531,7 @@ int sio_dp_stop(void) {
         usleep(1000);
     }
     g_dp_stage_rd = g_dp_stage_wr = g_dp_stage_used = 0;
-    g_reports[0x66] = 0;
+    g_reports[g_dp_ch] = 0;
     g_configured_ch = -1;
     printf("sio: DP stream stopped ret=%d reports=%u data_periods=%u data_bytes=%u\n",
             r, g_dp_reports, g_dp_periods, g_dp_bytes);

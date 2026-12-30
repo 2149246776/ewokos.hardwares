@@ -6,11 +6,12 @@
 
 /*
  * Apple M4 (T8132) pinctrl GPIO banks:
- *   bank 0: AP   @ 0x3881f0000, 32 pins
- *   bank 1: SMC  @ 0x38c820000, 18 pins
- *   bank 2: AOP  @ 0x390824000, 57 pins
- *   bank 3: SIO  @ 0x39a000000, 224 pins
- * gpio_no is the flattened 0..330 pin index across these banks.
+ *   bank 0: nub  @ 0x3881f0000, 32 pins
+ *   bank 1: smc  @ 0x38c820000, 18 pins
+ *   bank 2: aop  @ 0x390824000, 57 pins
+ *   bank 3: ap   @ 0x39a000000, 224 pins
+ * gpio_no is the flattened 0..330 pin index across these banks.  pinctrl_ap
+ * pins therefore start at offset 107.
  */
 #define GPIO_VA_BASE 0x53c00000ULL
 #define GPIO_BANK_STRIDE 0x4000u
@@ -21,8 +22,8 @@
 #define PMGR2_VA     0x53d80000ULL
 #define PMGR2_PHYS   0x388280000ULL
 #define PMGR2_SIZE   0x4000u
-#define PMGR_SIO_GPIO_OFF 0x120u   /* pinctrl@39a000000, PMGR0 */
-#define PMGR_AP_GPIO_OFF  0x90u    /* pinctrl@3881f0000 (nub_gpio), PMGR2 */
+#define PMGR_AP_GPIO_OFF   0x120u  /* pinctrl@39a000000 (ps_gpio), PMGR0 */
+#define PMGR_NUB_GPIO_OFF  0x90u   /* pinctrl@3881f0000 (ps_nub_gpio), PMGR2 */
 
 #define GPIO_DATA         (1u << 0)
 #define GPIO_MODE_MASK    (7u << 1)
@@ -57,9 +58,9 @@ static void gpio_pmgr_domain_on(ewokos_addr_t va, uint32_t off) {
 
 static void gpio_pmgr_power_on(void) {
     if (syscall3(SYS_MEM_MAP, PMGR0_VA, PMGR0_PHYS, PMGR0_SIZE) == PMGR0_VA)
-        gpio_pmgr_domain_on(PMGR0_VA, PMGR_SIO_GPIO_OFF);
+        gpio_pmgr_domain_on(PMGR0_VA, PMGR_AP_GPIO_OFF);
     if (syscall3(SYS_MEM_MAP, PMGR2_VA, PMGR2_PHYS, PMGR2_SIZE) == PMGR2_VA)
-        gpio_pmgr_domain_on(PMGR2_VA, PMGR_AP_GPIO_OFF);
+        gpio_pmgr_domain_on(PMGR2_VA, PMGR_NUB_GPIO_OFF);
 }
 
 void bsp_gpio_init(void) {

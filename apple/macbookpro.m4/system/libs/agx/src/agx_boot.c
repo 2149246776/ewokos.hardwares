@@ -2,6 +2,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <ewoksys/syscall.h>
+#include <ewoksys/kernel_tic.h>
 #include <ewoksys/klog.h>
 #include <ewoksys/dma.h>
 #include <apple_m4_platform.h>
@@ -421,14 +422,27 @@ static int map_range(uint64_t root, int fw, uint64_t va, uint64_t phys,
         uint64_t l2p = walk_or_alloc_l2(root, l0, l1, l2);
         if (!l2p)
             return -1;
-        uint64_t slot = l2p + (uint64_t)l2 * 8;
-        if (!overwrite && (rd64_pa(slot) & 1))
+        /* Resolve the L2 table once and fill the whole contiguous run that
+           stays inside this 2048-entry table; a 5K canvas is 2700 16K pages
+           and walking the software UAT per page made remaps take ms. */
+        uint32_t n = 2048u - l2;
+        uint64_t pages = len / AGX_PAGE;
+        if ((uint64_t)n > pages)
+            n = (uint32_t)pages;
+        volatile uint64_t* pte = (volatile uint64_t*)phys_to_va(
+                l2p + (uint64_t)l2 * 8);
+        if (!pte)
             return -1;
-        if (wr64_pa(slot, (phys & AGX_PTE_ADDR_MASK) | flags))
-            return -1;
-        va += AGX_PAGE;
-        phys += AGX_PAGE;
-        len -= AGX_PAGE;
+        uint64_t pa = phys & AGX_PTE_ADDR_MASK;
+        for (uint32_t i = 0; i < n; i++) {
+            if (!overwrite && (pte[i] & 1))
+                return -1;
+            pte[i] = pa | flags;
+            pa = (pa + AGX_PAGE) & AGX_PTE_ADDR_MASK;
+        }
+        va += (uint64_t)n * AGX_PAGE;
+        phys += (uint64_t)n * AGX_PAGE;
+        len -= (uint64_t)n * AGX_PAGE;
     }
     return 0;
 }
@@ -1482,10 +1496,18 @@ static int unmap_user_range(uint64_t va, uint64_t len) {
         if ((e1 & PTE_BRANCH) != PTE_BRANCH) {
             va += AGX_PAGE; len -= AGX_PAGE; continue;
         }
-        uint64_t slot = (e1 & AGX_PTE_ADDR_MASK) + (uint64_t)l2 * 8;
-        if (wr64_pa(slot, 0) != 0)
+        uint32_t n = 2048u - l2;
+        uint64_t pages = len / AGX_PAGE;
+        if ((uint64_t)n > pages)
+            n = (uint32_t)pages;
+        volatile uint64_t* pte = (volatile uint64_t*)phys_to_va(
+                (e1 & AGX_PTE_ADDR_MASK) + (uint64_t)l2 * 8);
+        if (!pte)
             return -1;
-        va += AGX_PAGE; len -= AGX_PAGE;
+        for (uint32_t i = 0; i < n; i++)
+            pte[i] = 0;
+        va += (uint64_t)n * AGX_PAGE;
+        len -= (uint64_t)n * AGX_PAGE;
     }
     return 0;
 }
@@ -1611,6 +1633,53 @@ static void agx_encode_literal32(uint8_t* out, unsigned dst, uint32_t value) {
     out[5] = (uint8_t)((value >> 9) & 0x0c);
     out[6] = (uint8_t)((value >> 13) & 0xff);
     out[7] = (uint8_t)((value >> 21) & 0x0f);
+}
+
+/* Wait for the firmware completion stamp of the submitted Work.  SYS_USLEEP
+ * only wakes on the 8192Hz scheduler tick, so sleeping between every check
+ * quantises a dispatch to ~122us steps: the tiny-work benchmark measured an
+ * average of 364us against a 242us best, i.e. exactly one extra tick.  A
+ * single tick sleep first costs no CPU and still covers jobs shorter than a
+ * tick; then poll the stamp against the fine clock for a bounded budget so
+ * the usual sub-millisecond dispatch completes without the tick latency.
+ * Larger jobs fall through to tick sleeps to keep one core free while the
+ * GPU rasterises/copies a multi-megabyte surface. */
+#define AGX_WAIT_SPIN_NS 400000ULL
+static int agx_wait_stamp(uint32_t stamp, uint64_t spin_ns)
+{
+    if (!g_stamp_reg)
+        g_stamp_reg = (volatile uint32_t*)(void*)(g_fw_stamp_p + 0x80U);
+    uint32_t cur = 0;
+    if (spin_ns > 0) {
+        syscall1(SYS_USLEEP, 1);
+        uint64_t start = 0, end = 0, now = 0;
+        int have_ns = (kernel_tic_nsec(&start) == 0);
+        end = start + spin_ns;
+        for (int i = 0; i < 4096; i++) {
+            cur = g_stamp_reg ? *g_stamp_reg : read_fw_u32(CJ_STAMP_VA + 0x80U);
+            if ((uint32_t)(cur - stamp) < 0x80000000u)
+                return 1;
+            if ((i & 15) == 0) {
+                if (have_ns) {
+                    if (kernel_tic_nsec(&now) == 0 && now >= end)
+                        break;
+                }
+                agx_mbox_service(g_asc_reg);
+                agx_drain_fw_events(0);
+            }
+        }
+    }
+    for (int i = 0; i < 60000; i++) {
+        if (i == 0 || (i & 3) == 0) {
+            agx_mbox_service(g_asc_reg);
+            agx_drain_fw_events(0);
+        }
+        cur = g_stamp_reg ? *g_stamp_reg : read_fw_u32(CJ_STAMP_VA + 0x80U);
+        if ((uint32_t)(cur - stamp) < 0x80000000u)
+            return 1;
+        syscall1(SYS_USLEEP, 1);
+    }
+    return 0;
 }
 
 static void agx_patch_launch_resources(const agx_shader_desc_t* sd) {
@@ -1772,32 +1841,16 @@ static int agx_dispatch_jobs(const struct agx_job* jobs, uint32_t count,
         return AGX_ERR_FAILED;
     }
 
-    if (!g_stamp_reg)
-        g_stamp_reg = (volatile uint32_t*)(void*)(g_fw_stamp_p + 0x80U);
-    int done = 0;
-    uint32_t cur = 0;
-    /* EwokOS usleep(<=200us) is a fine-counter busy spin; spinning for the
-     * whole firmware wait kept one g2dd core at ~90% during desktop
-     * compositing.  Cover the normal ~340us single-dispatch latency with a
-     * bounded 640us spin, then park on scheduler ticks so long raster jobs
-     * (5K scanout copies, HUD) do not burn a core while the GPU runs. */
-    for (int i = 0; i < 60000; i++) {
-        if (i == 0 || (i & 3) == 0) {
-            agx_mbox_service(g_asc_reg);
-            agx_drain_fw_events(0);
-        }
-        cur = g_stamp_reg ? *g_stamp_reg : read_fw_u32(CJ_STAMP_VA + 0x80U);
-        if ((uint32_t)(cur - stamp) < 0x80000000u) {
-            done = 1;
-            break;
-        }
-        /* Park until the next scheduler tick instead of busy-spinning on the
-         * completion stamp. The M4 tick runs at 8192Hz, so a 1us request
-         * costs zero CPU and wakes within ~122us; keeping the old 640us
-         * usleep(10) spin burned ~40% of a core at compositor frame rates. */
-        syscall1(SYS_USLEEP, 1);
-    }
-    if (!done) {
+    uint64_t work = 0;
+    for (uint32_t j = 0; j < count; j++)
+        work += (uint64_t)tgs[j][0] * tgs[j][1] * tgs[j][2];
+    /* 2D kernels pack four rows per thread, so this thread grid covers up to
+       4K-class surfaces (spinning out the tick latency there is worthwhile)
+       while 5K-class copies fall through to tick sleeps to keep a core free. */
+    uint64_t spin_ns = (work <= 0x280000ULL) ? AGX_WAIT_SPIN_NS : 0;
+    if (!agx_wait_stamp(stamp, spin_ns)) {
+        uint32_t cur = g_stamp_reg ? *g_stamp_reg :
+                read_fw_u32(CJ_STAMP_VA + 0x80U);
         klog("agx: dispatch timeout shader=%s target=0x%x cur=0x%x\n",
                 sds[0]->name, stamp, cur);
         klog("agx: state fwstamp=0x%x ptrs=%u/%u/%u notif=%u/%u/%u cons=%u done=%u prod=%u ev=%u/%u mbox a2i=0x%x i2a=0x%x\n",
@@ -2228,23 +2281,9 @@ int agx_dispatch_kllm(const struct agx_kjob* jobs, uint32_t count) {
         g_agx_wedged = 1;
         return AGX_ERR_FAILED;
     }
-    if (!g_stamp_reg)
-        g_stamp_reg = (volatile uint32_t*)(void*)(g_fw_stamp_p + 0x80U);
-    int done = 0;
-    uint32_t cur = 0;
-    for (int i = 0; i < 60000; i++) {
-        if (i == 0 || (i & 3) == 0) {
-            agx_mbox_service(g_asc_reg);
-            agx_drain_fw_events(0);
-        }
-        cur = g_stamp_reg ? *g_stamp_reg : read_fw_u32(CJ_STAMP_VA + 0x80U);
-        if ((uint32_t)(cur - stamp) < 0x80000000u) {
-            done = 1;
-            break;
-        }
-        syscall1(SYS_USLEEP, 1);
-    }
-    if (!done) {
+    if (!agx_wait_stamp(stamp, 0)) {
+        uint32_t cur = g_stamp_reg ? *g_stamp_reg :
+                read_fw_u32(CJ_STAMP_VA + 0x80U);
         klog("agx: dispatch timeout shader=%s target=0x%x cur=0x%x\n",
                 sds[0]->name, stamp, cur);
         klog("agx: state fwstamp=0x%x ptrs=%u/%u/%u notif=%u/%u/%u cons=%u done=%u prod=%u ev=%u/%u mbox a2i=0x%x i2a=0x%x\n",

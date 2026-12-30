@@ -107,11 +107,11 @@ static struct acio_ctl_state g_acio_ctl[BSP_USBPD_PORTS];
 
 static const struct acio_port_hw acio_ports[BSP_USBPD_PORTS] = {
     { 0x401ac0000ULL, 0x401080000ULL, 0x401108000ULL, 0x401f00000ULL, 0x401db0000ULL,
-      0, 0x378, { 0x3a8, 0x3b0, 0x420, 0x3a0 } }, /* ACIO0 / Back-middle */
+      0, 0x378, { 0x3a8, 0x3b0, 0x420, 0x3a0 } }, /* ACIO0 / USB-C Left Front (ATC0) */
     { 0x409ac0000ULL, 0x409080000ULL, 0x409108000ULL, 0x409f00000ULL, 0x409db0000ULL,
-      1, 0x428, { 0x438, 0x440, 0x448, 0x430 } }, /* ACIO1 / Back-left */
+      1, 0x428, { 0x438, 0x440, 0x448, 0x430 } }, /* ACIO1 / USB-C Left Rear (ATC1) */
     { 0x419ac0000ULL, 0x419080000ULL, 0x419108000ULL, 0x419f00000ULL, 0x419db0000ULL,
-      3, 0x480, { 0x4a0, 0x4b0, 0x4b8, 0x498 } }, /* ACIO3 / Back-right */
+      3, 0x480, { 0x4a0, 0x4b0, 0x4b8, 0x498 } }, /* ACIO3 / USB-C Right (ATC3) */
 };
 
 static int acio_pmgr_on(volatile uint8_t* pmgr, uint32_t off) {

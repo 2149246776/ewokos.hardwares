@@ -5,9 +5,11 @@
  */
 #include "atc_phy.h"
 #include <string.h>
+#include "adt.h"
 #include "m4_plat.h"
 #include "utils.h"
 #include "atc_tunables_data.h"
+#include "atc_j604_cio_data.h"
 #include <bsp/bsp_usbpd.h>
 
 #define AUSPLL_APB_CMD_OVERRIDE         0x2000
@@ -338,6 +340,31 @@ static inline void cmask(u32 off, u32 mask, u32 set) {
 static void apply_tunables(uintptr_t base, const struct atc_tunable* t, unsigned int n) {
     for (unsigned int i = 0; i < n; i++)
         mask32(base + t[i].offset, t[i].mask, t[i].value);
+}
+
+static int board_is_j604(void) {
+    return adt && (adt_is_compatible(adt, 0, "J604AP") ||
+            adt_is_compatible(adt, 0, "J604") ||
+            adt_is_compatible(adt, 0, "apple,j604"));
+}
+
+static void apply_cio_tunables(int atc_idx) {
+    if (board_is_j604()) {
+        if (atc_idx == 0)
+            apply_tunables(atc.core, atc_j604_cio_0,
+                    sizeof(atc_j604_cio_0) / sizeof(atc_j604_cio_0[0]));
+        else if (atc_idx == 1)
+            apply_tunables(atc.core, atc_j604_cio_1,
+                    sizeof(atc_j604_cio_1) / sizeof(atc_j604_cio_1[0]));
+        else if (atc_idx == 3)
+            apply_tunables(atc.core, atc_j604_cio_3,
+                    sizeof(atc_j604_cio_3) / sizeof(atc_j604_cio_3[0]));
+        return;
+    }
+    apply_tunables(atc.core, atc_tun_lane0_cio,
+                   sizeof(atc_tun_lane0_cio) / sizeof(atc_tun_lane0_cio[0]));
+    apply_tunables(atc.core, atc_tun_lane1_cio,
+                   sizeof(atc_tun_lane1_cio) / sizeof(atc_tun_lane1_cio[0]));
 }
 
 static void usb2_power_on(void) {
@@ -782,19 +809,31 @@ int atc_dp_init_idx(int atc_idx) {
     atc_active = &atc_states[atc_idx];
     if (atc.initialized && atc.mode == 0)
         return 0;
-    memset(&atc, 0, sizeof(atc));
+    atc.initialized = 0;
+    atc.mode = 0;
+    atc.usb2_up = 0;
     atc_cur_idx = atc_idx;
     atc_dp_idx = atc_idx;
-    u64 core = atc_idx == 0 ? 0x403000000ULL :
-            (atc_idx == 1 ? 0x40b000000ULL : 0x41b000000ULL);
-    u64 axi2af = atc_idx == 0 ? 0x400000000ULL :
-            (atc_idx == 1 ? 0x408000000ULL : 0x418000000ULL);
-    u64 usb2phy = atc_idx == 0 ? 0x402a90000ULL :
-            (atc_idx == 1 ? 0x40aa90000ULL : 0x41aa90000ULL);
-    atc.core = (uintptr_t)m4_map_mmio(core, 0x4c000);
-    atc.lpdptx = (uintptr_t)m4_map_mmio(core + 0x50000ULL, 0x8000);
-    atc.axi2af = (uintptr_t)m4_map_mmio(axi2af, 0x8000);
-    atc.usb2phy = (uintptr_t)m4_map_mmio(usb2phy, 0x4000);
+    static const u64 atc_core_phys[4] = {
+        0x403000000ULL, 0x40b000000ULL, 0x413000000ULL, 0x41b000000ULL
+    };
+    static const u64 atc_axi2af_phys[4] = {
+        0x400000000ULL, 0x408000000ULL, 0x410000000ULL, 0x418000000ULL
+    };
+    static const u64 atc_usb2phy_phys[4] = {
+        0x402a90000ULL, 0x40aa90000ULL, 0x412a90000ULL, 0x41aa90000ULL
+    };
+    u64 core = atc_core_phys[atc_idx];
+    u64 axi2af = atc_axi2af_phys[atc_idx];
+    u64 usb2phy = atc_usb2phy_phys[atc_idx];
+    if (!atc.core)
+        atc.core = (uintptr_t)m4_map_mmio(core, 0x4c000);
+    if (!atc.lpdptx)
+        atc.lpdptx = (uintptr_t)m4_map_mmio(core + 0x50000ULL, 0x8000);
+    if (!atc.axi2af)
+        atc.axi2af = (uintptr_t)m4_map_mmio(axi2af, 0x8000);
+    if (!atc.usb2phy)
+        atc.usb2phy = (uintptr_t)m4_map_mmio(usb2phy, 0x4000);
     if (!atc.core || !atc.lpdptx || !atc.axi2af || !atc.usb2phy) {
         printf("ATC: register mapping failed\n");
         return -1;
@@ -855,8 +894,9 @@ int atc_dp_init_idx(int atc_idx) {
           FIELD_PREP(ACIOPHY_CROSSBAR_PROTOCOL, ACIOPHY_CROSSBAR_PROTOCOL_DP));
     cclear(ATCPHY_MISC, ATCPHY_MISC_LANE_SWAP);
     int flip = 0;
-    int pd_idx = atc_idx == 0 ? 0 : (atc_idx == 1 ? 1 : 2); /* PD order: middle(ATC0), left(ATC1), right(ATC3) */
-    int have_orient = bsp_usbpd_orientation(pd_idx, &flip) == 0;
+    int pd_idx = atc_idx == 0 ? 0 : (atc_idx == 1 ? 1 : 2);
+    /* ATC2 is the J604 fixed HDMI route through ATC2 + DP2HDMI, with no PD. */
+    int have_orient = atc_idx == 2 ? 0 : (bsp_usbpd_orientation(pd_idx, &flip) == 0);
     if (have_orient && flip) {
         cmask(ACIOPHY_CROSSBAR_T8122, ACIOPHY_CROSSBAR_DP_SINGLE_PMA,
               FIELD_PREP(ACIOPHY_CROSSBAR_DP_SINGLE_PMA,
@@ -957,21 +997,36 @@ int atc_usb4_init_idx(int atc_idx, int usb4) {
     int target_mode = usb4 ? 2 : 1;
     if (atc.initialized && atc.mode == target_mode)
         return 0;
-    memset(&atc, 0, sizeof(atc));
+    atc.initialized = 0;
+    atc.mode = 0;
+    atc.usb2_up = 0;
     atc_cur_idx = atc_idx;
-    u64 core = atc_idx == 0 ? 0x403000000ULL :
-            (atc_idx == 1 ? 0x40b000000ULL : 0x41b000000ULL);
-    u64 axi2af = atc_idx == 0 ? 0x400000000ULL :
-            (atc_idx == 1 ? 0x408000000ULL : 0x418000000ULL);
-    u64 usb2phy = atc_idx == 0 ? 0x402a90000ULL :
-            (atc_idx == 1 ? 0x40aa90000ULL : 0x41aa90000ULL);
-    u64 pipehandler = atc_idx == 0 ? 0x402a84000ULL :
-            (atc_idx == 1 ? 0x40aa84000ULL : 0x41aa84000ULL);
-    atc.core = (uintptr_t)m4_map_mmio(core, 0x4c000);
-    atc.lpdptx = (uintptr_t)m4_map_mmio(core + 0x50000ULL, 0x8000);
-    atc.axi2af = (uintptr_t)m4_map_mmio(axi2af, 0x8000);
-    atc.usb2phy = (uintptr_t)m4_map_mmio(usb2phy, 0x4000);
-    atc.pipehandler = (uintptr_t)m4_map_mmio(pipehandler, 0x4000);
+    static const u64 atc_core_phys[4] = {
+        0x403000000ULL, 0x40b000000ULL, 0x413000000ULL, 0x41b000000ULL
+    };
+    static const u64 atc_axi2af_phys[4] = {
+        0x400000000ULL, 0x408000000ULL, 0x410000000ULL, 0x418000000ULL
+    };
+    static const u64 atc_usb2phy_phys[4] = {
+        0x402a90000ULL, 0x40aa90000ULL, 0x412a90000ULL, 0x41aa90000ULL
+    };
+    u64 core = atc_core_phys[atc_idx];
+    u64 axi2af = atc_axi2af_phys[atc_idx];
+    u64 usb2phy = atc_usb2phy_phys[atc_idx];
+    static const u64 atc_pipehandler_phys[4] = {
+        0x402a84000ULL, 0x40aa84000ULL, 0x412a84000ULL, 0x41aa84000ULL
+    };
+    u64 pipehandler = atc_pipehandler_phys[atc_idx];
+    if (!atc.core)
+        atc.core = (uintptr_t)m4_map_mmio(core, 0x4c000);
+    if (!atc.lpdptx)
+        atc.lpdptx = (uintptr_t)m4_map_mmio(core + 0x50000ULL, 0x8000);
+    if (!atc.axi2af)
+        atc.axi2af = (uintptr_t)m4_map_mmio(axi2af, 0x8000);
+    if (!atc.usb2phy)
+        atc.usb2phy = (uintptr_t)m4_map_mmio(usb2phy, 0x4000);
+    if (!atc.pipehandler)
+        atc.pipehandler = (uintptr_t)m4_map_mmio(pipehandler, 0x4000);
     if (!atc.core || !atc.lpdptx || !atc.axi2af || !atc.usb2phy || !atc.pipehandler)
         return -1;
     atc.current_rate = -1;
@@ -990,10 +1045,7 @@ int atc_usb4_init_idx(int atc_idx, int usb4) {
     cset(ATCPHY_MISC, ATCPHY_MISC_T8130_UNK3);
     apply_tunables(atc.axi2af, atc_tun_axi2af, atc_tun_axi2af_count);
     apply_tunables(atc.core, atc_tun_common_b, atc_tun_common_b_count);
-    apply_tunables(atc.core, atc_tun_lane0_cio,
-                   sizeof(atc_tun_lane0_cio) / sizeof(atc_tun_lane0_cio[0]));
-    apply_tunables(atc.core, atc_tun_lane1_cio,
-                   sizeof(atc_tun_lane1_cio) / sizeof(atc_tun_lane1_cio[0]));
+    apply_cio_tunables(atc_idx);
     cset(ATCPHY_POWER_CTRL, ATCPHY_POWER_PHY_RESET_N);
     udelay(100);
     cset(ACIOPHY_CFG0, ACIOPHY_CFG0_COMMON_SMALL);
@@ -1016,7 +1068,7 @@ int atc_usb4_init_idx(int atc_idx, int usb4) {
           ACIOPHY_LANE_MODE_RX1 | ACIOPHY_LANE_MODE_TX1, 0);
     int flip = 0;
     int pd_idx = atc_idx == 0 ? 0 : (atc_idx == 1 ? 1 : 2);
-    int have_orient = bsp_usbpd_orientation(pd_idx, &flip) == 0;
+    int have_orient = atc_idx == 2 ? 0 : (bsp_usbpd_orientation(pd_idx, &flip) == 0);
     cmask(ACIOPHY_CROSSBAR_T8122, ACIOPHY_CROSSBAR_PROTOCOL,
           FIELD_PREP(ACIOPHY_CROSSBAR_PROTOCOL,
                      (have_orient && flip) ? 1u : 0u));

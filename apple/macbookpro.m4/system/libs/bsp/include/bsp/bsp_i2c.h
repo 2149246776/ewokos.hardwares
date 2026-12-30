@@ -14,7 +14,8 @@ typedef struct {
     int ready;
 } bsp_i2c_t;
 
-/* index 0: i2c1 @ 0x3ad014000 (CS42L84); index 1: i2c3 @ 0x3ad01c000 (SN012776). */
+/* index 0: i2c1 @ 0x3ad014000 (CS42L84); index 1: i2c3 @ 0x3ad01c000 (SN012776);
+ * index 2: i2c0 @ 0x3ad010000 (HDMI pcon0); index 3: i2c4 @ 0x3ad020000 (display peripherals). */
 int bsp_i2c_init(bsp_i2c_t* bus, int index);
 int bsp_i2c_transfer(bsp_i2c_t* bus, uint8_t addr7,
         const uint8_t* wbuf, uint32_t wlen,

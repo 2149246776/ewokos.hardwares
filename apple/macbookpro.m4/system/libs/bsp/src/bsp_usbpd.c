@@ -1,7 +1,10 @@
 /*
  * bsp_usbpd.c - Apple SN201202X USB-C PD controller over SPMI (M4).
  *
- * Three controllers live on spmi@388908000 at USIDs 0x08/0x0a/0x0c.
+ * MacBook Pro M4 (J604) has two SPMI buses: hpm0/hpm1 (Left Front / Left
+ * Rear, USIDs 0x0c/0x0a on nub-spmi-a0 @0x388908000) and hpm3 (Right, USID
+ * 0x0c on nub-spmi-a1 @0x388a08000).  The second bus is encoded as bit 7 of
+ * the usid carried through the public port snapshot APIs.
  * Register access mirrors Linux's sn201202x glue: write the 7-bit register
  * selector through SPMI register-zero, then read from SPMI address 0x20 or
  * write at 0xa0.  No IRQs are used yet; the controller is woken with the SPMI
@@ -43,14 +46,41 @@
 #define TPS_DATA_TBT_CONNECTION  (1u << 16)
 #define TPS_DATA_USB4_CONNECTION (1u << 23)
 
+#define SPMI_USID_BUS1 0x80u
+
 static const struct {
     uint8_t usid;
     const char* label;
 } g_ports[BSP_USBPD_PORTS] = {
-    { 0x0c, "Back-middle" },
-    { 0x0a, "Back-left" },
-    { 0x08, "Back-right" },
+    { 0x0c, "USB-C Left Front" },            /* hpm0, a0 @c, ATC0 */
+    { 0x0a, "USB-C Left Rear" },             /* hpm1, a0 @a, ATC1 */
+    { SPMI_USID_BUS1 | 0x0c, "USB-C Right" },/* hpm3, a1 @c, ATC3 */
 };
+
+static inline int usid_bus(uint8_t usid) {
+    return (usid & SPMI_USID_BUS1) ? 1 : 0;
+}
+static inline uint8_t usid_raw(uint8_t usid) {
+    return (uint8_t)(usid & 0x7fu);
+}
+static inline int pd_cmd(uint8_t usid, uint8_t opc) {
+    return bsp_spmi_cmd_bus(usid_bus(usid), usid_raw(usid), opc);
+}
+static inline int pd_reg_read(uint8_t usid, uint8_t addr5, uint8_t* val) {
+    return bsp_spmi_reg_read_bus(usid_bus(usid), usid_raw(usid), addr5, val);
+}
+static inline int pd_reg_write(uint8_t usid, uint8_t addr5, uint8_t val) {
+    return bsp_spmi_reg_write_bus(usid_bus(usid), usid_raw(usid), addr5, val);
+}
+static inline int pd_reg_zero_write(uint8_t usid, uint8_t data) {
+    return bsp_spmi_reg_zero_write_bus(usid_bus(usid), usid_raw(usid), data);
+}
+static inline int pd_ext_read(uint8_t usid, uint8_t addr8, uint8_t* buf, uint32_t len) {
+    return bsp_spmi_ext_read_bus(usid_bus(usid), usid_raw(usid), addr8, buf, len);
+}
+static inline int pd_ext_write(uint8_t usid, uint8_t addr8, const uint8_t* buf, uint32_t len) {
+    return bsp_spmi_ext_write_bus(usid_bus(usid), usid_raw(usid), addr8, buf, len);
+}
 
 static inline uint64_t now_ns(void) {
     uint64_t t = 0;
@@ -236,12 +266,12 @@ static void spmi_unlock(void) {
 static int select_reg(uint8_t usid, uint8_t reg, uint32_t timeout_us) {
     if (reg >= 0x80)
         return -1;
-    if (bsp_spmi_reg_zero_write(usid, reg) != 0)
+    if (pd_reg_zero_write(usid, reg) != 0)
         return -2;
     uint64_t end = now_ns() + (uint64_t)timeout_us * 1000ULL;
     for (;;) {
         uint8_t val = 0;
-        if (bsp_spmi_reg_read(usid, 0, &val) != 0)
+        if (pd_reg_read(usid, 0, &val) != 0)
             return -3;
         if (val == reg)
             return 0;
@@ -256,21 +286,21 @@ static int select_reg(uint8_t usid, uint8_t reg, uint32_t timeout_us) {
     }
 }
 
-static int wake_port(uint8_t usid) {    if (bsp_spmi_cmd(usid, 0x13 /* WAKEUP */) != 0)
+static int wake_port(uint8_t usid) {    if (pd_cmd(usid, 0x13 /* WAKEUP */) != 0)
         return -1;
     uint64_t end = now_ns() + 500000000ULL;
     int tries = 0;
     while ((int64_t)(now_ns() - end) < 0) {
         tries++;
         if (tries % 20 == 0)
-            bsp_spmi_cmd(usid, 0x13);
+            pd_cmd(usid, 0x13);
         int r = select_reg(usid, TPS_REG_MODE, 5000);
         if (r == -4)
             continue;
         if (r != 0)
             return -2;
         uint8_t size = 0;
-        if (bsp_spmi_reg_read(usid, 0x1f, &size) == 0 && size)
+        if (pd_reg_read(usid, 0x1f, &size) == 0 && size)
             return 0;
         delay_us(1000);
     }
@@ -278,7 +308,13 @@ static int wake_port(uint8_t usid) {    if (bsp_spmi_cmd(usid, 0x13 /* WAKEUP */
 }
 
 int bsp_usbpd_init(void) {
-    return bsp_spmi_init();
+    spmi_lock();
+    int r0 = bsp_spmi_init_bus(0);
+    int r1 = bsp_spmi_init_bus(1);
+    spmi_unlock();
+    if (r0 != 0)
+        return r0;
+    return r1;
 }
 
 static int bsp_usbpd_read_reg_locked(uint8_t usid, uint8_t reg, uint8_t* buf, uint32_t len) {
@@ -287,7 +323,7 @@ static int bsp_usbpd_read_reg_locked(uint8_t usid, uint8_t reg, uint8_t* buf, ui
     if (select_reg(usid, reg, 100000) != 0)
         return -2;
     uint8_t size = 0;
-    if (bsp_spmi_reg_read(usid, 0x1f, &size) == 0 && size) {
+    if (pd_reg_read(usid, 0x1f, &size) == 0 && size) {
         if (size < len || size > 0x40)
             return -4;
     }
@@ -297,7 +333,7 @@ static int bsp_usbpd_read_reg_locked(uint8_t usid, uint8_t reg, uint8_t* buf, ui
         uint32_t chunk = len - done;
         if (chunk > 16)
             chunk = 16;
-        if (bsp_spmi_ext_read(usid, (uint8_t)off, buf + done, chunk) != 0)
+        if (pd_ext_read(usid, (uint8_t)off, buf + done, chunk) != 0)
             return -5;
         off += chunk;
         done += chunk;
@@ -323,7 +359,7 @@ static int bsp_usbpd_write_reg_locked(uint8_t usid, uint8_t reg, const uint8_t* 
         uint32_t chunk = len - done;
         if (chunk > 16)
             chunk = 16;
-        if (bsp_spmi_ext_write(usid, (uint8_t)off, buf + done, chunk) != 0)
+        if (pd_ext_write(usid, (uint8_t)off, buf + done, chunk) != 0)
             return -3;
         off += chunk;
         done += chunk;
@@ -444,7 +480,8 @@ static int bsp_usbpd_dp_info_locked(int index, int* flip, int* dp_pin, int* dp_h
                 return -1;
         }
         int plug = (st.status & BSP_USBPD_STATUS_PLUG) != 0;
-        if (plug && attached) *attached = 1;
+        int dp_alt = plug && (st.data_status & BSP_USBPD_DATA_DP) != 0;
+        if (dp_alt && attached) *attached = 1;
         if (plug) {
             uint64_t tnow = now_ns();
             if (!(st.status & BSP_USBPD_STATUS_DATAROLE) && tnow >= next_role) {
@@ -455,10 +492,8 @@ static int bsp_usbpd_dp_info_locked(int index, int* flip, int* dp_pin, int* dp_h
                 next_pwr = tnow + 200000000ULL;
                 (void)bsp_usbpd_set_power_role(st.usid, 1);
             }
-            if (!usbw_sent) {
-                (void)bsp_usbpd_usbw(st.usid, 0x00);
+            if (!usbw_sent && bsp_usbpd_usbw(st.usid, 0x00) == 0)
                 usbw_sent = 1;
-            }
         }
         if (plug && (st.data_status & BSP_USBPD_DATA_DP)) {
             if (flip) *flip = (st.status & BSP_USBPD_STATUS_FLIP) ? 1 : 0;
@@ -607,13 +642,13 @@ const char* bsp_usbpd_port_label(int index) {
     return g_ports[index].label;
 }
 
-static int bsp_usbpd_probe_locked(int index, bsp_usbpd_port_t* out) {
-    if (!out || index < 0 || index >= BSP_USBPD_PORTS)
+static int bsp_usbpd_probe_usid_locked(uint8_t usid, const char* label,
+        bsp_usbpd_port_t* out) {
+    if (!out)
         return -1;
     memset(out, 0, sizeof(*out));
-    out->usid = g_ports[index].usid;
-    out->label = g_ports[index].label;
-    uint8_t usid = out->usid;
+    out->usid = usid;
+    out->label = label;
 
     if (wake_port(usid) != 0)
         return -2;
@@ -696,9 +731,10 @@ static int bsp_usbpd_probe_locked(int index, bsp_usbpd_port_t* out) {
     return 0;
 }
 
-static int bsp_usbpd_probe_once(int index, bsp_usbpd_port_t* out) {
+static int bsp_usbpd_probe_usid_once(uint8_t usid, const char* label,
+        bsp_usbpd_port_t* out) {
     spmi_lock();
-    int r = bsp_usbpd_probe_locked(index, out);
+    int r = bsp_usbpd_probe_usid_locked(usid, label, out);
     spmi_unlock();
     return r;
 }
@@ -707,13 +743,14 @@ static int bsp_usbpd_probe_once(int index, bsp_usbpd_port_t* out) {
  * other clients may probe them concurrently over SPMI. A register
  * selection interleaved by another process can fail a size/read check or return
  * a stale/garbled block; validate obvious invariants and retry the snapshot. */
-int bsp_usbpd_probe(int index, bsp_usbpd_port_t* out) {
-    if (!out || index < 0 || index >= BSP_USBPD_PORTS)
+static int bsp_usbpd_probe_usid(uint8_t usid, const char* label,
+        bsp_usbpd_port_t* out) {
+    if (!out)
         return -1;
     int last = -1;
     for (int attempt = 0; attempt < 3; attempt++) {
         memset(out, 0, sizeof(*out));
-        int r = bsp_usbpd_probe_once(index, out);
+        int r = bsp_usbpd_probe_usid_once(usid, label, out);
         last = r;
         if (r == 0) {
             int mode_ok = (memcmp(out->mode, "APP ", 4) == 0) ||
@@ -730,4 +767,29 @@ int bsp_usbpd_probe(int index, bsp_usbpd_port_t* out) {
         delay_us(2000);
     }
     return last;
+}
+
+int bsp_usbpd_probe(int index, bsp_usbpd_port_t* out) {
+    if (!out || index < 0 || index >= BSP_USBPD_PORTS)
+        return -1;
+    return bsp_usbpd_probe_usid(g_ports[index].usid,
+            g_ports[index].label, out);
+}
+
+/* J604 MagSafe 3: hpm5 on nub-spmi-a0 USID 0x08, Power In only, no USB
+ * data path.  It is outside the BSP_USBPD_PORTS ATC/ACIO mapping. */
+#define BSP_USBPD_MAGSAFE_USID 0x08
+
+int bsp_usbpd_magsafe_boot(void) {
+    int r = bsp_usbpd_init();
+    if (r != 0)
+        return r;
+    return bsp_usbpd_boot_s0(BSP_USBPD_MAGSAFE_USID);
+}
+
+int bsp_usbpd_magsafe_probe(bsp_usbpd_port_t* out) {
+    int r = bsp_usbpd_init();
+    if (r != 0)
+        return r;
+    return bsp_usbpd_probe_usid(BSP_USBPD_MAGSAFE_USID, "MagSafe 3", out);
 }

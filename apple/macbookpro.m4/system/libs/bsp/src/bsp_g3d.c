@@ -36,7 +36,7 @@
 #define M4_G3D_SUB_MAX_TRIS 256u
 #define M4_G3D_SUB_MAX_VERTS 65536u
 #define M4_G3D_SUB_TILE 16.0f
-#define M4_G3D_SUB_MAX_SPLIT 16u
+#define M4_G3D_SUB_MAX_SPLIT 48u
 #define M4_G3D_SUB_PAGE 16384ULL
 #define M4_G3D_SUB_POS_VA 0x78000000ULL
 #define M4_G3D_SUB_COL_VA 0x78200000ULL
@@ -127,9 +127,11 @@ static int g3d_ensure_buffers(void)
 /* Map a buffer to its fixed role VA slot.  The geometry kernels index from
    the buffer base, so a non-page-aligned physical base would need an offset
    the fixed root pointer cannot express: decline that case. */
-static void g3d_unif_publish(void* p)
+static void g3d_unif_publish(void* p, uint32_t bytes)
 {
-	(void)sys_cache_op(p, M4_G3D_UNIF_BYTES, SYS_CACHE_OP_CLEAN);
+	bytes = (bytes + 63u) & ~63u;
+	if(bytes > 0 && bytes <= M4_G3D_UNIF_BYTES)
+		(void)sys_cache_op(p, bytes, SYS_CACHE_OP_CLEAN);
 }
 
 static int bind_buf(int slot, uint64_t phy, uint32_t bytes)
@@ -310,11 +312,9 @@ static int m4_g3d_project(const float* m, float vw, float vh,
 
 static void m4_g3d_sub_vertex(const float* p0, const float* p1,
 		const float* p2, const float* c0, const float* c1,
-		const float* c2, uint32_t cs, uint32_t u, uint32_t v,
-		uint32_t s, uint32_t* outv)
+		const float* c2, uint32_t cs, float fu, float fv,
+		uint32_t* outv)
 {
-	float fu = (float)u / (float)s;
-	float fv = (float)v / (float)s;
 	float fw = 1.0f - fu - fv;
 	float* dp = g_sub_pos_cpu + (size_t)(*outv) * 3u;
 	float* dc = g_sub_col_cpu + (size_t)(*outv) * (size_t)cs;
@@ -372,10 +372,12 @@ static int32_t bsp_g3d_draw_fs(const m4_pgl_blob_t *bp,
 		bsp_m4_gpu_unlock();
 		return G2D_ERR_NOT_SUPPORTED;
 	}
-	memset(g_runif_cpu, 0, M4_G3D_UNIF_BYTES);
 	uint32_t copy = num_uniforms;
 	if(copy > M4_G3D_UNIF_BYTES / 4u)
 		copy = M4_G3D_UNIF_BYTES / 4u;
+	uint32_t copy_pad = copy > M4_PGL_FS_TEXMETA_DWORD + 16u ?
+			copy : M4_PGL_FS_TEXMETA_DWORD + 16u;
+	memset(g_runif_cpu, 0, (size_t)copy_pad * 4u);
 	memcpy(g_runif_cpu, unif, (size_t)copy * 4u);
 	uint32_t *u = (uint32_t *)g_runif_cpu;
 	u[0] = stride / 4u;
@@ -394,7 +396,7 @@ static int32_t bsp_g3d_draw_fs(const m4_pgl_blob_t *bp,
 			m[0] = m[1] = m[2] = m[3] = 0;
 		}
 	}
-	g3d_unif_publish(g_runif_cpu);
+	g3d_unif_publish(g_runif_cpu, copy_pad * 4u);
 	__asm__ volatile("dsb sy" ::: "memory");
 	int ok = 1;
 	ok &= bind_buf(AGX_BUF_FB, fb_phy, (uint32_t)fb_bytes);
@@ -549,17 +551,19 @@ int32_t bsp_g3d_draw(ewokos_addr_t fb_phy, int32_t w, int32_t h,
 	if(fused_kind) {
 		xucp = g_funif_cpu;
 		rucp = g_funif_cpu + split * 4u;
-		memset(xucp, 0, M4_G3D_UNIF_BYTES);
 		if(xunif + runif > M4_G3D_UNIF_BYTES / 4u)
 			goto done;
+		memset(xucp, 0, (size_t)(xunif + runif) * 4u);
 		memcpy(xucp, unif, (xunif + runif) * 4u);
 	} else {
-		memset(g_xunif_cpu, 0, M4_G3D_UNIF_BYTES);
-		if(xunif > 0)
+		if(xunif > 0) {
+			memset(g_xunif_cpu, 0, (size_t)xunif * 4u);
 			memcpy(g_xunif_cpu, unif, xunif * 4u);
-		memset(g_runif_cpu, 0, M4_G3D_UNIF_BYTES);
-		if(runif > 0)
+		}
+		if(runif > 0) {
+			memset(g_runif_cpu, 0, (size_t)runif * 4u);
 			memcpy(g_runif_cpu, (const uint32_t *)unif + split, runif * 4u);
+		}
 	}
 
 	/* Parallelise large low-poly triangles (see M4_G3D_SUB_* above). */
@@ -624,21 +628,26 @@ int32_t bsp_g3d_draw(ewokos_addr_t fb_phy, int32_t w, int32_t h,
 					const float* c1 = sc + (size_t)(t * 3u + 1u) * cs;
 					const float* c2 = sc + (size_t)(t * 3u + 2u) * cs;
 					uint32_t s = splits[t];
+					float inv_s = 1.0f / (float)s;
 					for(uint32_t i = 0; i < s; i++) {
+						float fu0 = (float)i * inv_s;
+						float fu1 = (float)(i + 1u) * inv_s;
 						for(uint32_t j = 0; j < s - i; j++) {
+							float fv0 = (float)j * inv_s;
+							float fv1 = (float)(j + 1u) * inv_s;
 							m4_g3d_sub_vertex(p0, p1, p2, c0, c1, c2,
-									cs, i, j, s, &outv);
+									cs, fu0, fv0, &outv);
 							m4_g3d_sub_vertex(p0, p1, p2, c0, c1, c2,
-									cs, i + 1u, j, s, &outv);
+									cs, fu1, fv0, &outv);
 							m4_g3d_sub_vertex(p0, p1, p2, c0, c1, c2,
-									cs, i, j + 1u, s, &outv);
+									cs, fu0, fv1, &outv);
 							if(i + j + 2u <= s) {
 								m4_g3d_sub_vertex(p0, p1, p2, c0, c1, c2,
-										cs, i + 1u, j, s, &outv);
+										cs, fu1, fv0, &outv);
 								m4_g3d_sub_vertex(p0, p1, p2, c0, c1, c2,
-										cs, i + 1u, j + 1u, s, &outv);
+										cs, fu1, fv1, &outv);
 								m4_g3d_sub_vertex(p0, p1, p2, c0, c1, c2,
-										cs, i, j + 1u, s, &outv);
+										cs, fu0, fv1, &outv);
 							}
 						}
 					}
@@ -709,7 +718,7 @@ int32_t bsp_g3d_draw(ewokos_addr_t fb_phy, int32_t w, int32_t h,
 			.fb_color = px, .z_color = 0xffffffffu,
 			.flags = use_depth ? 3u : 1u
 		};
-		memset(g_cunif_cpu, 0, M4_G3D_UNIF_BYTES);
+		memset(g_cunif_cpu, 0, sizeof(p));
 		memcpy(g_cunif_cpu, &p, sizeof(p));
 		ok &= bind_buf(AGX_BUF_UNIFORM_C, (uint64_t)g_cunif_phy,
 				M4_G3D_UNIF_BYTES);
@@ -718,13 +727,13 @@ int32_t bsp_g3d_draw(ewokos_addr_t fb_phy, int32_t w, int32_t h,
 		goto done;
 
 	if(fused_kind) {
-		g3d_unif_publish(g_funif_cpu);
+		g3d_unif_publish(g_funif_cpu, (xunif + runif) * 4u);
 	} else {
-		g3d_unif_publish(g_xunif_cpu);
-		g3d_unif_publish(g_runif_cpu);
+		g3d_unif_publish(g_xunif_cpu, xunif * 4u);
+		g3d_unif_publish(g_runif_cpu, runif * 4u);
 	}
 	if(first_frame)
-		g3d_unif_publish(g_cunif_cpu);
+		g3d_unif_publish(g_cunif_cpu, sizeof(struct agx_clear2_params));
 
 	if(fused_kind) {
 		struct agx_job fjobs[2];

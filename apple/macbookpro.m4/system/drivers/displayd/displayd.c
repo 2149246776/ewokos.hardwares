@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
-/* Apple M4 (J773g) user-space display driver: DCP/RTKit HDMI bring-up. */
+/* Apple M4 MacBook Pro (J604) user-space display driver: DCP internal panel
+ * and external USB-C DP / HDMI bring-up. */
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,15 +55,22 @@ static int _dcp_thread_started;
 static u64 g_fb_dva;
 static u64 g_fb_map_pa;
 static u64 g_fb_map_size;
-static u32 g_ext_pd_port;
+static int g_ext_pd_port = -1;
 static int g_ext_hpd_state = -1;
 static int g_usb4_started[BSP_USBPD_PORTS];
 static u32 g_cur_w, g_cur_h, g_cur_fps, g_cur_bpp, g_cur_enc, g_cur_col, g_cur_eotf;
 static int g_cur_valid;
 static int g_primary_hpd_state = -1;
+static int g_internal_panel;
+static int g_panel_power_on;
+static int g_panel_timing_cnt;
+static int g_panel_color_cnt;
+static int g_display_sleeping;
+static int g_brightness = 255;
 static int g_mode_change_cnt;
 static int g_hotplug_mode_ticks;
 static int g_dp_audio_on;
+static int g_privacy_mic;
 static u32 g_color_max_bpp = 32;
 static pthread_mutex_t g_dcp_io_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -71,6 +79,8 @@ static pthread_mutex_t g_dcp_io_lock = PTHREAD_MUTEX_INITIALIZER;
 #define DP_AUDIO_CMD_STATUS 0x1003
 #define DP_AUDIO_CMD_STOP   0x1004
 #define DP_AUDIO_CMD_ACIO_FORCE 0x1005
+#define DISPLAY_CMD_PANEL_POWER 0x1006
+#define DISPLAY_CMD_PRIVACY_MIC 0x1007
 #define DP_AUDIO_PERIOD_BYTES 8192
 
 void m4_logf(const char* fmt, ...) {
@@ -98,7 +108,7 @@ static void print_fps(u32 fps) {
 }
 
 static int timing_fits_link(const dcp_timing_mode_t* m) {
-    if (g_ext_pd_port == 0 || !g_dcp || !g_dcp->phy)
+    if (g_ext_pd_port < 0 || !g_dcp || !g_dcp->phy)
         return 1;
     u32 rate = dptx_phy_get_link_rate_mbps(g_dcp->phy);
     u32 lanes = dptx_phy_get_active_lanes(g_dcp->phy);
@@ -120,7 +130,7 @@ static void choose_timing(dcp_timing_mode_t* modes, int cnt,
                 dptx_phy_get_link_rate_mbps(g_dcp->phy) : 0;
         u32 lanes = g_dcp && g_dcp->phy ?
                 dptx_phy_get_active_lanes(g_dcp->phy) : 0;
-        if (g_ext_pd_port > 0)
+        if (g_ext_pd_port >= 0)
             printf("displayd: DP link rate=%u Mbps lanes=%u\n", rate, lanes);
         for (int i = 0; i < cnt; i++) {
             printf("displayd: timing[%d] %ux%u valid=%u fps=",
@@ -145,7 +155,7 @@ static void choose_timing(dcp_timing_mode_t* modes, int cnt,
          * retains those while still preferring a natural timing at the same
          * resolution (e.g. 4K@60 over 4K@75 with flags=0x10). */
         COMPARE((modes[i].pad[0] & 0x40u) == 0, (best->pad[0] & 0x40u) == 0);
-        if (g_ext_pd_port > 0)
+        if (g_ext_pd_port >= 0)
             COMPARE(timing_fits_link(&modes[i]), timing_fits_link(best));
         COMPARE(modes[i].width, best->width);
         COMPARE(modes[i].height, best->height);
@@ -267,14 +277,23 @@ static u64 displayd_prepare_fb(u32 w, u32 h) {
             printf("displayd: dynamic fb dma_phy_addr failed\n");
             return 0;
         }
+        u64 ndva = map_framebuffer_iova(g_dcp, npa, need);
+        if (!ndva) {
+            dma_free(va);
+            printf("displayd: framebuffer DART mapping failed\n");
+            return 0;
+        }
         fb_dma_va = va;
         fb_dma_size = need;
         fb_phys = npa;
         fb_size = need;
-        pa = npa;
+        g_fb_dva = ndva;
+        g_fb_map_pa = npa;
+        g_fb_map_size = need;
         printf("displayd: dynamic fb va=%llx pa=%llx size=%llu\n",
                 (unsigned long long)va, (unsigned long long)npa,
                 (unsigned long long)need);
+        return ndva;
     }
     if (g_fb_dva && g_fb_map_pa == pa && g_fb_map_size >= need)
         return g_fb_dva;
@@ -287,6 +306,13 @@ static u64 displayd_prepare_fb(u32 w, u32 h) {
     g_fb_map_pa = pa;
     g_fb_map_size = need;
     return dva;
+}
+
+static u32 displayd_panel_notch(u32 mode_h) {
+    if (!g_internal_panel || fb_fw_height == 0 || mode_h <= fb_fw_height)
+        return 0;
+    u32 notch = mode_h - fb_fw_height;
+    return notch <= 160u ? notch : 0;
 }
 
 static void displayd_fill_layer(dcp_layer_t* layer, u64 fb_dva,
@@ -359,7 +385,7 @@ static int displayd_program_mode(int timing_cnt, int color_cnt) {
     int rhpd = dcp_ib_get_hpd(g_iboot, &rt_cnt, &rc_cnt);
     printf("displayd: post-power hpd=%d timing=%d color=%d\n",
             rhpd, rt_cnt, rc_cnt);
-    if (rhpd > 0 && rt_cnt > 0 && rc_cnt > 0) {
+    if ((rhpd > 0 || g_internal_panel) && rt_cnt > 0 && rc_cnt > 0) {
         dcp_timing_mode_t* rtm = NULL;
         ret = dcp_ib_get_timing_modes(g_iboot, &rtm);
         if (ret == rt_cnt) {
@@ -367,6 +393,7 @@ static int displayd_program_mode(int timing_cnt, int color_cnt) {
             choose_timing(rtm, ret, &rbest, 1);
             if (rbest.valid && rbest.width && rbest.height) {
                 tbest = rbest;
+                timing_cnt = rt_cnt;
             }
         }
         dcp_color_mode_t* rcm = NULL;
@@ -376,6 +403,7 @@ static int displayd_program_mode(int timing_cnt, int color_cnt) {
             choose_color(rcm, ret, &rcb, g_color_max_bpp, 1);
             if (rcb.valid && rcb.bpp >= 24 && rcb.bpp <= g_color_max_bpp) {
                 cbest = rcb;
+                color_cnt = rc_cnt;
             }
         }
         if (tbest.valid && tbest.width <= 8192 && tbest.height <= 8192) {
@@ -414,9 +442,14 @@ static int displayd_program_mode(int timing_cnt, int color_cnt) {
     g_cur_col = cbest.colorimetry;
     g_cur_eotf = cbest.eotf;
     g_cur_valid = 1;
+    g_panel_power_on = 1;
+    g_panel_timing_cnt = timing_cnt;
+    g_panel_color_cnt = color_cnt;
     g_mode_change_cnt = 0;
     u32 fb_stride = (tbest.width * 4u + 63u) & ~63u;
-    publish_fb_geometry(tbest.width, tbest.height, cbest.bpp,
+    u32 notch = displayd_panel_notch(tbest.height);
+    u32 visible_h = tbest.height - notch;
+    publish_fb_geometry(tbest.width, visible_h, cbest.bpp,
             APPLE_M4_FB_FMT_BGRA);
     {
         /* timing fps is 16.16 fixed point: derive the final presentation
@@ -441,13 +474,16 @@ static int displayd_program_mode(int timing_cnt, int color_cnt) {
         printf("displayd: framebuffer CPU map failed\n");
         return -1;
     }
+    if (notch)
+        memset(fb_cpu, 0, (size_t)fb_stride * notch);
     memset(&_fb_info, 0, sizeof(_fb_info));
     _fb_info.width = tbest.width;
-    _fb_info.height = tbest.height;
+    _fb_info.height = visible_h;
     _fb_info.vwidth = tbest.width;
-    _fb_info.vheight = tbest.height;
+    _fb_info.vheight = visible_h;
     _fb_info.pitch = fb_stride;
     _fb_info.depth = 32;
+    _fb_info.yoffset = notch;
     _fb_info.pointer = (ewokos_addr_t)(uintptr_t)fb_cpu;
     _fb_info.size = (uint32_t)fb_size;
     _fb_info.size_max = (uint32_t)fb_size;
@@ -455,7 +491,8 @@ static int displayd_program_mode(int timing_cnt, int color_cnt) {
     _fb_info.phy_base = fb_phys;
     _fb_info.bus_base = fb_phys;
 
-    printf("displayd: done\n");
+    printf("displayd: done visible=%ux%u notch=%u\n",
+            tbest.width, visible_h, notch);
     return 0;
 }
 
@@ -505,16 +542,26 @@ static int displayd_try_bringup(const display_config_t* cfg) {
         return -1;
     }
     printf("displayd: dptx connected\n");
-    if (cfg->pd_port <= 0) {
+    if (cfg->dptx_phy[0] && cfg->pd_port < 0) {
         ret = dcp_set_hpd(g_dcp, true);
         printf("DPTXPort: set_hpd(1) ret=%d\n", ret);
         if (ret < 0)
             return -1;
     }
+    if (!cfg->dptx_phy[0]) {
+        /* Internal panel / non-DPTX display engine: power the pipe before
+         * querying HPD and modes, matching the bootloader sequence. */
+        ret = dcp_ib_set_power(g_iboot, true);
+        printf("displayd: panel set_power(1) ret=%d\n", ret);
+        if (ret < 0)
+            return -1;
+        mdelay(100);
+    }
 
     int timing_cnt = 0, color_cnt = 0, hpd = 0;
-    int pd_hpd_pulsed = cfg->pd_port <= 0;
-    int pd_wait = cfg->pd_port > 0 ? 50 : 0;
+    int panel_only = cfg->dptx_phy[0] == '\0';
+    int pd_hpd_pulsed = cfg->pd_port < 0;
+    int pd_wait = cfg->pd_port >= 0 ? 50 : 0;
     for (int i = 0; i < 100; i++) {
         if (dcp_work(g_dcp) < 0) {
             printf("displayd: dcp_work failed during HPD wait\n");
@@ -547,19 +594,27 @@ static int displayd_try_bringup(const display_config_t* cfg) {
             printf("displayd: get_hpd failed %d\n", hpd);
             return -1;
         }
-        if (hpd && timing_cnt > 0 && color_cnt > 0)
+        /* Internal panels have no hot-plug signal; modes are valid even
+         * when the firmware reports HPD low. */
+        if (panel_only) {
+            if (timing_cnt > 0 && color_cnt > 0)
+                break;
+        } else if (hpd && timing_cnt > 0 && color_cnt > 0) {
             break;
+        }
         usleep(100 * 1000);
     }
-    printf("displayd: hpd=%d timing=%d color=%d\n", hpd, timing_cnt, color_cnt);
-    if (!hpd || timing_cnt <= 0 || color_cnt <= 0) {
+    printf("displayd: hpd=%d timing=%d color=%d panel=%d\n",
+            hpd, timing_cnt, color_cnt, panel_only);
+    if ((!panel_only && !hpd) || timing_cnt <= 0 || color_cnt <= 0) {
         printf("displayd: no connected display/modes\n");
         return -1;
     }
 
-    g_ext_pd_port = cfg->pd_port > 0 ? (u32)cfg->pd_port : 0;
+    g_internal_panel = panel_only;
+    g_ext_pd_port = cfg->pd_port >= 0 ? cfg->pd_port : -1;
     g_ext_hpd_state = 1;
-    if (cfg->pd_port <= 0)
+    if (cfg->pd_port < 0)
         g_primary_hpd_state = 1;
     return displayd_program_mode(timing_cnt, color_cnt);
 }
@@ -579,7 +634,7 @@ static void displayd_cleanup_failed(void) {
 }
 
 static void displayd_note_path(const char* name) {
-    int fd = open("/tmp/displayd.path", O_WRONLY | O_CREAT | O_TRUNC);
+    int fd = open("/tmp/displayd.path", O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd >= 0) {
         (void)write(fd, name, strlen(name));
         (void)write(fd, "\n", 1);
@@ -597,7 +652,158 @@ static int displayd_try_ext(const display_config_t* cfg, const char* path) {
     return -1;
 }
 
+static int board_is_j604(void) {
+    return adt_is_compatible(adt, 0, "J604AP") ||
+           adt_is_compatible(adt, 0, "J604") ||
+           adt_is_compatible(adt, 0, "apple,j604");
+}
+
+#define AOP_PINCTRL_PHYS 0x390824000ULL
+#define J604_HDMI_HPD_PIN 41
+
+static int displayd_j604_hdmi_hpd(void) {
+    static volatile u32* pin;
+    static int pin_configured;
+    if (!pin) {
+        volatile u8* base = (volatile u8*)m4_map_mmio(AOP_PINCTRL_PHYS, 0x4000);
+        if (!base)
+            return -1;
+        pin = (volatile u32*)(base + J604_HDMI_HPD_PIN * 4u);
+    }
+    if (!pin_configured) {
+        u32 v = *pin;
+        if (!(v & (1u << 21))) {
+            v &= ~((7u << 1) | (3u << 5));
+            v |= (7u << 1) | (1u << 9);
+            *pin = v;
+            __asm__ volatile("dsb sy" ::: "memory");
+            usleep(1000);
+        }
+        pin_configured = 1;
+    }
+    return (*pin & 1u) ? 1 : 0;
+}
+
+static const display_config_t cfg_j604_panel = {
+    .dcp = "/arm-io/dcp",
+    .dcp_dart = "/arm-io/dart-dcp",
+    .disp_dart = "/arm-io/dart-disp0",
+    .dptx_phy = "",
+    .dp2hdmi_gpio = "",
+    .pmgr_dev = "DISP0_CPU0",
+    .dcp_alias = "dcp",
+    .dcp_index = 0,
+    .num_dptxports = 0,
+    .die = 0,
+    .dpxbar_base = 0,
+    .dpxbar_state = -1,
+    .pd_port = -1,
+};
+
+struct j604_usbc_port {
+    int pd;
+    int atc;
+    const char* phy;
+    const char* label;
+    u64 dpxbar;
+};
+
+static const struct j604_usbc_port j604_usbc_ports[] = {
+    { 0, 0, "/arm-io/atc-phy0", "USB-C Left Front/ATC0", 0x40304c000ULL },
+    { 1, 1, "/arm-io/atc-phy1", "USB-C Left Rear/ATC1",  0x40b04c000ULL },
+    { 2, 3, "/arm-io/atc-phy3", "USB-C Right/ATC3",     0x41b04c000ULL },
+};
+
+static int displayd_try_j604_ext_pipe(const struct j604_usbc_port* port, int pipe) {
+    display_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    if (pipe == 0) {
+        strcpy((char*)cfg.dcp, "/arm-io/dcpext0");
+        strcpy((char*)cfg.dcp_dart, "/arm-io/dart-dcpext0");
+        strcpy((char*)cfg.disp_dart, "/arm-io/dart-dispext0");
+        strcpy((char*)cfg.pmgr_dev, "DISPEXT0_CPU0");
+        strcpy((char*)cfg.dcp_alias, "dcpext0");
+        cfg.dcp_index = 1;
+        cfg.dpxbar_state = 2;
+    } else {
+        strcpy((char*)cfg.dcp, "/arm-io/dcpext1");
+        strcpy((char*)cfg.dcp_dart, "/arm-io/dart-dcpext1");
+        strcpy((char*)cfg.disp_dart, "/arm-io/dart-dispext1");
+        strcpy((char*)cfg.pmgr_dev, "DISPEXT1_CPU0");
+        strcpy((char*)cfg.dcp_alias, "dcpext1");
+        cfg.dcp_index = 2;
+        cfg.dpxbar_state = 4;
+    }
+    strcpy((char*)cfg.dptx_phy, port->phy);
+    cfg.num_dptxports = 2;
+    cfg.die = 0;
+    cfg.dpxbar_base = port->dpxbar;
+    cfg.pd_port = port->pd;
+    char path[64];
+    snprintf(path, sizeof(path), "%s->%s", cfg.dcp_alias, port->label);
+    return displayd_try_ext(&cfg, path);
+}
+
+static int displayd_try_j604_hdmi(void) {
+    static const display_config_t cfg = {
+        .dcp = "/arm-io/dcpext0",
+        .dcp_dart = "/arm-io/dart-dcpext0",
+        .disp_dart = "/arm-io/dart-dispext0",
+        .dptx_phy = "/arm-io/atc-phy2",
+        .dp2hdmi_gpio = "",
+        .pmgr_dev = "DISPEXT0_CPU0",
+        .dcp_alias = "dcpext0",
+        .dcp_index = 1,
+        .num_dptxports = 2,
+        .die = 0,
+        .dpxbar_base = 0x41304c000ULL,
+        .dpxbar_state = 2,
+        .pd_port = -1,
+    };
+    return displayd_try_ext(&cfg, "dcpext0/ATC2-HDMI");
+}
+
+static int displayd_bringup_j604(void) {
+    printf("displayd: start (J604 internal DCP panel + USB-C DP)\n");
+    int hdmi_hpd = -1;
+    if (displayd_try_bringup(&cfg_j604_panel) == 0) {
+        displayd_note_path("dcp/internal-panel");
+        return 0;
+    }
+    displayd_cleanup_failed();
+
+    int have[3] = { 0, 0, 0 };
+    int hpd[3] = { 0, 0, 0 };
+    int att[3] = { 0, 0, 0 };
+    for (int i = 0; i < 3; i++) {
+        int flip = 0, pin = 0;
+        if (bsp_usbpd_dp_info(i, &flip, &pin, &hpd[i], &att[i]) == 0)
+            have[i] = 1;
+        printf("displayd: USB-C pd%d att=%d hpd=%d pin=%d flip=%d info=%d\n",
+                i, att[i], hpd[i], pin, flip, have[i]);
+    }
+    /* Try attached Type-C DP ports on both external pipes. */
+    for (unsigned i = 0; i < sizeof(j604_usbc_ports) / sizeof(j604_usbc_ports[0]); i++) {
+        const struct j604_usbc_port* p = &j604_usbc_ports[i];
+        if (!att[p->pd] && !hpd[p->pd])
+            continue;
+        for (int pipe = 0; pipe < 2; pipe++) {
+            if (displayd_try_j604_ext_pipe(p, pipe) == 0)
+                return 0;
+        }
+    }
+    hdmi_hpd = displayd_j604_hdmi_hpd();
+    printf("displayd: J604 HDMI HPD (AOP GPIO41) = %d\n", hdmi_hpd);
+    if (hdmi_hpd != 0 && displayd_try_j604_hdmi() == 0)
+        return 0;
+    return -1;
+}
+
 static int displayd_bringup(void) {
+    adt_init_runtime();
+    if (board_is_j604())
+        return displayd_bringup_j604();
+
     static const display_config_t cfg_primary = {
         .dcp = "/arm-io/dcp",
         .dcp_dart = "/arm-io/dart-dcp",
@@ -706,6 +912,79 @@ static uint32_t fb_mask_component(uint32_t v8, uint32_t mask) {
     return (uint32_t)((v << shift) & mask);
 }
 
+static const uint8_t _bright_lut[256] = {
+    0, 21, 28, 34, 39, 43, 46, 50, 53, 56, 59, 61, 64, 66, 68, 70,
+    72, 74, 76, 78, 80, 82, 84, 85, 87, 89, 90, 92, 93, 95, 96, 98,
+    99, 101, 102, 103, 105, 106, 107, 109, 110, 111, 112, 114, 115, 116, 117, 118,
+    119, 120, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135,
+    136, 137, 138, 139, 140, 141, 142, 143, 144, 144, 145, 146, 147, 148, 149, 150,
+    151, 151, 152, 153, 154, 155, 156, 156, 157, 158, 159, 160, 160, 161, 162, 163,
+    164, 164, 165, 166, 167, 167, 168, 169, 170, 170, 171, 172, 173, 173, 174, 175,
+    175, 176, 177, 178, 178, 179, 180, 180, 181, 182, 182, 183, 184, 184, 185, 186,
+    186, 187, 188, 188, 189, 190, 190, 191, 192, 192, 193, 194, 194, 195, 195, 196,
+    197, 197, 198, 199, 199, 200, 200, 201, 202, 202, 203, 203, 204, 205, 205, 206,
+    206, 207, 207, 208, 209, 209, 210, 210, 211, 212, 212, 213, 213, 214, 214, 215,
+    215, 216, 217, 217, 218, 218, 219, 219, 220, 220, 221, 221, 222, 223, 223, 224,
+    224, 225, 225, 226, 226, 227, 227, 228, 228, 229, 229, 230, 230, 231, 231, 232,
+    232, 233, 233, 234, 234, 235, 235, 236, 236, 237, 237, 238, 238, 239, 239, 240,
+    240, 241, 241, 242, 242, 243, 243, 244, 244, 245, 245, 246, 246, 247, 247, 248,
+    248, 249, 249, 249, 250, 250, 251, 251, 252, 252, 253, 253, 254, 254, 255, 255,
+};
+
+static uint32_t fb_mask_r, fb_mask_g, fb_mask_b;
+static uint32_t fb_mask_r_shift, fb_mask_g_shift, fb_mask_b_shift;
+static uint64_t fb_mask_r_max, fb_mask_g_max, fb_mask_b_max;
+static int fb_mask_ready;
+static int _fb_pixel_direct; /* 0 slow, 1 identity, 2 alpha-masked identity */
+static uint8_t _fb_bright_lut[256];
+static int _fb_bright_lut_level = -1;
+
+static void fb_mask_prepare(void) {
+    if (fb_mask_ready)
+        return;
+    fb_mask_ready = 1;
+    uint32_t masks[3] = { fb_fw_rmask, fb_fw_gmask, fb_fw_bmask };
+    uint32_t* out_mask[3] = { &fb_mask_r, &fb_mask_g, &fb_mask_b };
+    uint32_t* out_shift[3] = { &fb_mask_r_shift, &fb_mask_g_shift, &fb_mask_b_shift };
+    uint64_t* out_max[3] = { &fb_mask_r_max, &fb_mask_g_max, &fb_mask_b_max };
+    for (int i = 0; i < 3; i++) {
+        uint32_t mask = masks[i];
+        uint32_t shift = 0;
+        while (shift < 32 && ((mask >> shift) & 1u) == 0)
+            shift++;
+        uint32_t m = mask >> shift;
+        int bits = 0;
+        while (m) {
+            bits++;
+            m >>= 1;
+        }
+        *out_mask[i] = mask;
+        *out_shift[i] = shift;
+        *out_max[i] = bits >= 32 ? 0xffffffffULL : ((1ULL << bits) - 1ULL);
+    }
+    if (!fb_fw_fallback) {
+        _fb_pixel_direct = 1;
+    } else if (fb_fw_format == 2 &&
+            fb_fw_rmask == 0x00ff0000u && fb_fw_gmask == 0x0000ff00u &&
+            fb_fw_bmask == 0x000000ffu) {
+        _fb_pixel_direct = 2;
+    } else if (fb_fw_format != 0 &&
+            !(fb_fw_format == 2 && (fb_fw_rmask | fb_fw_gmask | fb_fw_bmask))) {
+        _fb_pixel_direct = 1;
+    } else {
+        _fb_pixel_direct = 0;
+    }
+}
+
+static inline uint32_t fb_mask_fast(uint32_t v8, uint32_t mask, uint32_t shift, uint64_t maxv) {
+    if (!mask)
+        return 0;
+    if (maxv == 255)
+        return (v8 << shift) & mask;
+    uint64_t v = ((uint64_t)v8 * maxv + 127ULL) / 255ULL;
+    return (uint32_t)((v << shift) & mask);
+}
+
 static uint32_t fb_out_pixel(uint32_t c) {
     if (!fb_fw_fallback)
         return c; /* DCP FMT_BGRA path keeps raw 0xAARRGGBB words */
@@ -714,10 +993,12 @@ static uint32_t fb_out_pixel(uint32_t c) {
     uint32_t b = c & 0xffu;
     if (fb_fw_format == 0) /* PixelRedGreenBlueReserved8BitPerColor */
         return r | (g << 8) | (b << 16) | 0xff000000u;
-    if (fb_fw_format == 2 && (fb_fw_rmask | fb_fw_gmask | fb_fw_bmask))
-        return fb_mask_component(r, fb_fw_rmask) |
-               fb_mask_component(g, fb_fw_gmask) |
-               fb_mask_component(b, fb_fw_bmask);
+    if (fb_fw_format == 2 && (fb_fw_rmask | fb_fw_gmask | fb_fw_bmask)) {
+        fb_mask_prepare();
+        return fb_mask_fast(r, fb_mask_r, fb_mask_r_shift, fb_mask_r_max) |
+               fb_mask_fast(g, fb_mask_g, fb_mask_g_shift, fb_mask_g_max) |
+               fb_mask_fast(b, fb_mask_b, fb_mask_b_shift, fb_mask_b_max);
+    }
     return c; /* PixelBlueGreenRedReserved8BitPerColor or unknown */
 }
 
@@ -780,20 +1061,63 @@ static uint32_t fb_flush_rect(const disp_info_t* fbinfo, const graph_t* g,
     uint32_t pitch_px = pitch / 4u;
     if (pitch_px == 0)
         return 0;
+    uint32_t yoff = fbinfo->yoffset;
     if (fbinfo->size && pitch) {
         uint32_t max_rows = fbinfo->size / pitch;
-        if ((uint32_t)y1 > max_rows)
-            y1 = (int32_t)max_rows;
+        if (yoff >= max_rows)
+            return 0;
+        if ((uint32_t)y1 > max_rows - yoff)
+            y1 = (int32_t)(max_rows - yoff);
         if (y0 >= y1)
             return 0;
     }
     volatile uint32_t* dst = (volatile uint32_t*)(uintptr_t)fbinfo->pointer;
     const uint32_t* src = g->buffer;
+    int blevel = g_brightness < 0 ? 0 : g_brightness;
+    if (blevel > 255)
+        blevel = 255;
+    fb_mask_prepare();
+    uint32_t bscale = _bright_lut[blevel];
+    if (blevel < 255 && _fb_bright_lut_level != blevel) {
+        for (int i = 0; i < 256; i++)
+            _fb_bright_lut[i] = (uint8_t)(((unsigned)i * bscale + 127u) / 255u);
+        _fb_bright_lut_level = blevel;
+    }
+    int pr_cx = (int)fbinfo->width - 22;
+    int pr_cy = 14;
     for (int32_t y = y0; y < y1; y++) {
         const uint32_t* s = src + (uint32_t)y * g->w;
-        volatile uint32_t* d = dst + (uint32_t)y * pitch_px;
-        for (int32_t x = x0; x < x1; x++)
-            d[x] = fb_out_pixel(s[x]);
+        volatile uint32_t* d = dst + (uint32_t)(yoff + y) * pitch_px;
+        if (blevel == 255 && !g_privacy_mic) {
+            if (_fb_pixel_direct == 1) {
+                for (int32_t x = x0; x < x1; x++)
+                    d[x] = s[x];
+            } else if (_fb_pixel_direct == 2) {
+                for (int32_t x = x0; x < x1; x++)
+                    d[x] = s[x] & 0x00ffffffu;
+            } else {
+                for (int32_t x = x0; x < x1; x++)
+                    d[x] = fb_out_pixel(s[x]);
+            }
+            continue;
+        }
+        for (int32_t x = x0; x < x1; x++) {
+            uint32_t c = s[x];
+            if (blevel < 255) {
+                uint32_t a = c & 0xff000000u;
+                uint32_t r = _fb_bright_lut[(c >> 16) & 0xffu];
+                uint32_t gg = _fb_bright_lut[(c >> 8) & 0xffu];
+                uint32_t b = _fb_bright_lut[c & 0xffu];
+                c = a | (r << 16) | (gg << 8) | b;
+            }
+            if (g_privacy_mic) {
+                int dx = x - pr_cx;
+                int dy = (int)y - pr_cy;
+                if (dx * dx + dy * dy <= 49)
+                    c = 0xff20e070u;
+            }
+            d[x] = fb_out_pixel(c);
+        }
     }
     __asm__ volatile("dsb sy" ::: "memory");
     return (uint32_t)(x1 - x0) * (uint32_t)(y1 - y0) * 4u;
@@ -810,16 +1134,159 @@ static disp_info_t* fb_get_info(void) {
     return &_fb_info;
 }
 
-static void displayd_ext_reconnect(void) {
-    if (!g_dcp || !g_iboot)
+static void displayd_brightness_save(void) {
+    int fd = open("/tmp/displayd.brightness", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0)
         return;
+    char b[16];
+    int n = snprintf(b, sizeof(b), "%d\n", g_brightness);
+    if (n > 0)
+        (void)write(fd, b, (size_t)n);
+    close(fd);
+}
+
+static void displayd_brightness_load(void) {
+    int fd = open("/tmp/displayd.brightness", O_RDONLY);
+    if (fd < 0)
+        return;
+    char b[16];
+    memset(b, 0, sizeof(b));
+    int n = (int)read(fd, b, sizeof(b) - 1);
+    close(fd);
+    if (n <= 0)
+        return;
+    int v = atoi(b);
+    if (v < 8)
+        v = 8;
+    if (v > 255)
+        v = 255;
+    g_brightness = v;
+    fbdisplayd_set_g2d_scanout(g_brightness >= 255 && !g_privacy_mic);
+}
+
+static int displayd_wake_locked(void) {
+    int tc = g_panel_timing_cnt;
+    int cc = g_panel_color_cnt;
+    int qtc = 0, qcc = 0;
+    int hpd = dcp_ib_get_hpd(g_iboot, &qtc, &qcc);
+    if (hpd >= 0 && qtc > 0 && qcc > 0) {
+        tc = qtc;
+        cc = qcc;
+    } else if (g_internal_panel) {
+        if (dcp_ib_set_power(g_iboot, true) >= 0) {
+            mdelay(100);
+            if (dcp_ib_get_hpd(g_iboot, &qtc, &qcc) >= 0 &&
+                    qtc > 0 && qcc > 0) {
+                tc = qtc;
+                cc = qcc;
+            }
+        }
+    }
+    if (tc <= 0 || cc <= 0)
+        return -1;
+    return displayd_program_mode(tc, cc);
+}
+
+static char* displayd_dev_cmd(int from_pid, int argc, char** argv) {
+    (void)from_pid;
+    if (argc <= 0 || !argv || !argv[0])
+        return NULL;
+    if (!strcmp(argv[0], "sleep") || !strcmp(argv[0], "wake")) {
+        int on = !strcmp(argv[0], "wake");
+        int rc = 0;
+        if (g_iboot) {
+            pthread_mutex_lock(&g_dcp_io_lock);
+            if (!on) {
+                if (g_panel_power_on) {
+                    rc = dcp_ib_set_power(g_iboot, false);
+                    if (rc >= 0) {
+                        g_panel_power_on = 0;
+                        g_display_sleeping = 1;
+                    }
+                } else {
+                    g_display_sleeping = 1;
+                }
+            } else if (!g_panel_power_on) {
+                rc = displayd_wake_locked();
+                g_display_sleeping = 0;
+                if (rc >= 0 && !g_dp_audio_on)
+                    dcp_audio_reset_cookie();
+                else if (rc < 0) {
+                    g_primary_hpd_state = 0;
+                    g_ext_hpd_state = 0;
+                }
+            } else {
+                g_display_sleeping = 0;
+            }
+            pthread_mutex_unlock(&g_dcp_io_lock);
+            printf("displayd: %s rc=%d\n", argv[0], rc);
+        } else {
+            g_display_sleeping = on ? 0 : 1;
+        }
+        char* ret = (char*)malloc(24);
+        if (ret)
+            snprintf(ret, 24, "%s\n", rc < 0 ? "error" :
+                    (on ? "awake" : "sleeping"));
+        return ret;
+    }
+    if (!strcmp(argv[0], "status")) {
+        char* ret = (char*)malloc(192);
+        if (ret) {
+            snprintf(ret, 192,
+                    "displayd: internal=%d panel_power=%d sleeping=%d brightness=%d "
+                    "mode=%ux%u valid=%d dp_audio=%d privacy=%d\n",
+                    g_internal_panel, g_panel_power_on, g_display_sleeping,
+                    g_brightness, g_cur_w, g_cur_h, g_cur_valid, g_dp_audio_on,
+                    g_privacy_mic);
+        }
+        return ret;
+    }
+    if (!strcmp(argv[0], "brightness")) {
+        if (argc > 1 && argv[1] != NULL) {
+            int v = g_brightness;
+            if (!strcmp(argv[1], "up") || !strcmp(argv[1], "down")) {
+                int step = (argc > 2 && argv[2] != NULL) ? atoi(argv[2]) : 16;
+                if (step <= 0)
+                    step = 16;
+                v += (!strcmp(argv[1], "up")) ? step : -step;
+            } else {
+                v = atoi(argv[1]);
+            }
+            if (v < 8)
+                v = 8;
+            if (v > 255)
+                v = 255;
+            g_brightness = v;
+            fbdisplayd_set_g2d_scanout(g_brightness >= 255 && !g_privacy_mic);
+            displayd_brightness_save();
+            fbdisplayd_refresh();
+            printf("displayd: brightness=%d (software fallback)\n", g_brightness);
+        }
+        char* ret = (char*)malloc(32);
+        if (ret)
+            snprintf(ret, 32, "brightness=%d\n", g_brightness);
+        return ret;
+    }
+    return NULL;
+}
+
+static int displayd_ext_reconnect(void) {
+    if (!g_dcp || !g_iboot || g_display_sleeping)
+        return -1;
     int timing_cnt = 0, color_cnt = 0, hpd = 0;
+    pthread_mutex_lock(&g_dcp_io_lock);
+    if (!g_dp_audio_on)
+        dcp_audio_reset_cookie();
+    (void)dcp_set_hpd(g_dcp, true);
+    pthread_mutex_unlock(&g_dcp_io_lock);
     for (int i = 0; i < 50; i++) {
-        if (dcp_work(g_dcp) < 0)
-            return;
-        hpd = dcp_ib_get_hpd(g_iboot, &timing_cnt, &color_cnt);
-        if (hpd < 0)
-            return;
+        pthread_mutex_lock(&g_dcp_io_lock);
+        int wr = dcp_work(g_dcp);
+        if (wr >= 0)
+            hpd = dcp_ib_get_hpd(g_iboot, &timing_cnt, &color_cnt);
+        pthread_mutex_unlock(&g_dcp_io_lock);
+        if (wr < 0 || hpd < 0)
+            return -1;
         if (hpd && timing_cnt > 0 && color_cnt > 0)
             break;
         usleep(100 * 1000);
@@ -827,10 +1294,13 @@ static void displayd_ext_reconnect(void) {
     if (!hpd || timing_cnt <= 0 || color_cnt <= 0) {
         printf("displayd: DP reconnect wait failed hpd=%d timing=%d color=%d\n",
                 hpd, timing_cnt, color_cnt);
-        return;
+        return -1;
     }
     printf("displayd: DP reconnect programming mode\n");
-    (void)displayd_program_mode(timing_cnt, color_cnt);
+    pthread_mutex_lock(&g_dcp_io_lock);
+    int rc = displayd_program_mode(timing_cnt, color_cnt);
+    pthread_mutex_unlock(&g_dcp_io_lock);
+    return rc < 0 ? -1 : 0;
 }
 
 static int dp_audio_dev_cntl(int cmd, proto_t* in, proto_t* out) {
@@ -888,6 +1358,16 @@ static int dp_audio_dev_cntl(int cmd, proto_t* in, proto_t* out) {
         if (out)
             PF->addi(out, g_dp_audio_on ? sio_dp_pending() : -1);
         return 0;
+    case DISPLAY_CMD_PRIVACY_MIC: {
+        if (!in)
+            return -1;
+        g_privacy_mic = proto_read_int(in) ? 1 : 0;
+        fbdisplayd_set_g2d_scanout(g_brightness >= 255 && !g_privacy_mic);
+        fbdisplayd_refresh();
+        if (out)
+            PF->addi(out, g_privacy_mic);
+        return 0;
+    }
     case DP_AUDIO_CMD_ACIO_FORCE: {
         if (!in)
             return -1;
@@ -896,7 +1376,9 @@ static int dp_audio_dev_cntl(int cmd, proto_t* in, proto_t* out) {
         if (port < 0 || port >= BSP_USBPD_PORTS)
             return -1;
         int atc_idx = port == 0 ? 0 : (port == 1 ? 1 : 3);
+        pthread_mutex_lock(&g_dcp_io_lock);
         int arc = atc_usb4_init_idx(atc_idx, usb4);
+        pthread_mutex_unlock(&g_dcp_io_lock);
         int src = -1;
         int trc = -1;
         struct bsp_acio_topology topo;
@@ -942,17 +1424,52 @@ static int dp_audio_dev_cntl(int cmd, proto_t* in, proto_t* out) {
             printf("displayd: DP audio stream closed\n");
         }
         return 0;
+    case DISPLAY_CMD_PANEL_POWER: {
+        if (!in || !g_iboot)
+            return -1;
+        int on = proto_read_int(in) ? 1 : 0;
+        int r = 0;
+        pthread_mutex_lock(&g_dcp_io_lock);
+        if (!on) {
+            if (g_panel_power_on) {
+                r = dcp_ib_set_power(g_iboot, false);
+                if (r >= 0) {
+                    g_panel_power_on = 0;
+                    g_display_sleeping = 1;
+                }
+                printf("displayd: panel power off rc=%d\n", r);
+            } else {
+                g_display_sleeping = 1;
+            }
+        } else if (!g_panel_power_on) {
+            r = displayd_wake_locked();
+            g_display_sleeping = 0;
+            if (r >= 0 && !g_dp_audio_on)
+                dcp_audio_reset_cookie();
+            else if (r < 0) {
+                g_primary_hpd_state = 0;
+                g_ext_hpd_state = 0;
+            }
+            printf("displayd: panel power on rc=%d\n", r);
+        } else {
+            g_display_sleeping = 0;
+        }
+        pthread_mutex_unlock(&g_dcp_io_lock);
+        if (out)
+            PF->addi(out, r < 0 ? -1 : 0);
+        return 0;
+    }
     default:
         return -1;
     }
 }
 
 static int displayd_get_hpd_quiet(int* timing_cnt, int* color_cnt) {
-    dcp_ib_set_quiet(1);
     pthread_mutex_lock(&g_dcp_io_lock);
+    dcp_ib_set_quiet(1);
     int hpd = dcp_ib_get_hpd(g_iboot, timing_cnt, color_cnt);
-    pthread_mutex_unlock(&g_dcp_io_lock);
     dcp_ib_set_quiet(0);
+    pthread_mutex_unlock(&g_dcp_io_lock);
     return hpd;
 }
 
@@ -978,17 +1495,46 @@ static int displayd_select_modes(int timing_cnt, int color_cnt,
 }
 
 static void displayd_hotplug_poll(void) {
-    if (!g_dcp || !g_iboot)
+    if (!g_dcp || !g_iboot || g_internal_panel || g_display_sleeping)
         return;
     int timing_cnt = 0, color_cnt = 0;
-    int hpd = displayd_get_hpd_quiet(&timing_cnt, &color_cnt);
-    if (hpd < 0)
-        return;
+    int hdmi_route = board_is_j604() && g_ext_pd_port < 0;
+    int hpd;
+    if (hdmi_route) {
+        static int low_polls;
+        int gh = displayd_j604_hdmi_hpd();
+        if (gh < 0)
+            return;
+        if (gh) {
+            low_polls = 0;
+            hpd = 1;
+        } else {
+            /* Converter service requests pulse HPD low briefly; require two
+             * consecutive poll lows before treating it as an unplug. */
+            if (++low_polls < 2)
+                return;
+            hpd = 0;
+        }
+        if (hpd) {
+            int ihpd = displayd_get_hpd_quiet(&timing_cnt, &color_cnt);
+            if (ihpd < 0)
+                return;
+        }
+    } else {
+        hpd = displayd_get_hpd_quiet(&timing_cnt, &color_cnt);
+        if (hpd < 0)
+            return;
+    }
 
-    if (g_ext_pd_port == 0) {
-        if (!hpd || timing_cnt <= 0 || color_cnt <= 0) {
+    if (g_ext_pd_port < 0) {
+        if (!hpd || (!hdmi_route && (timing_cnt <= 0 || color_cnt <= 0))) {
             if (g_primary_hpd_state != 0) {
                 printf("displayd: primary HPD 1 -> 0\n");
+                if (hdmi_route) {
+                    pthread_mutex_lock(&g_dcp_io_lock);
+                    (void)dcp_set_hpd(g_dcp, false);
+                    pthread_mutex_unlock(&g_dcp_io_lock);
+                }
                 g_primary_hpd_state = 0;
                 g_mode_change_cnt = 0;
             }
@@ -996,6 +1542,11 @@ static void displayd_hotplug_poll(void) {
         }
         if (g_primary_hpd_state == 0) {
             printf("displayd: primary HPD 0 -> 1\n");
+            if (hdmi_route) {
+                pthread_mutex_lock(&g_dcp_io_lock);
+                (void)dcp_set_hpd(g_dcp, true);
+                pthread_mutex_unlock(&g_dcp_io_lock);
+            }
             for (int i = 0; i < 20; i++) {
                 pthread_mutex_lock(&g_dcp_io_lock);
                 (void)dcp_work(g_dcp);
@@ -1005,18 +1556,21 @@ static void displayd_hotplug_poll(void) {
                     break;
                 usleep(100000);
             }
-            g_primary_hpd_state = 1;
+            int reconnected = 0;
             if (hpd > 0 && timing_cnt > 0 && color_cnt > 0) {
                 printf("displayd: primary reconnect programming mode\n");
                 pthread_mutex_lock(&g_dcp_io_lock);
-                (void)displayd_program_mode(timing_cnt, color_cnt);
+                reconnected = displayd_program_mode(timing_cnt, color_cnt) >= 0;
                 pthread_mutex_unlock(&g_dcp_io_lock);
             }
+            g_primary_hpd_state = reconnected ? 1 : 0;
             return;
         }
     } else if (!hpd || timing_cnt <= 0 || color_cnt <= 0) {
         return;
     }
+    if (timing_cnt <= 0 || color_cnt <= 0)
+        return;
 
     /* HPD may stay high while a monitor swaps EDID/resolution; compare the
      * selected mode periodically and reprogram after it is stable. */
@@ -1043,6 +1597,8 @@ static void displayd_hotplug_poll(void) {
             g_cur_w, g_cur_h, tb.width, tb.height);
     g_mode_change_cnt = 0;
     pthread_mutex_lock(&g_dcp_io_lock);
+    if (!g_dp_audio_on)
+        dcp_audio_reset_cookie();
     (void)displayd_program_mode(timing_cnt, color_cnt);
     pthread_mutex_unlock(&g_dcp_io_lock);
 }
@@ -1063,7 +1619,7 @@ static void* dcp_work_thread(void* arg) {
         if (++hpd_polls >= 50) {
             hpd_polls = 0;
             displayd_hotplug_poll();
-            if (g_ext_pd_port > 0 && g_iboot) {
+            if (g_ext_pd_port >= 0 && g_iboot) {
                 bsp_usbpd_port_t ps;
                 memset(&ps, 0, sizeof(ps));
                 if (bsp_usbpd_probe((int)g_ext_pd_port, &ps) == 0 && ps.ok) {
@@ -1077,13 +1633,19 @@ static void* dcp_work_thread(void* arg) {
                     } else if (hpd != g_ext_hpd_state) {
                         printf("displayd: PD HPD %d -> %d\n", g_ext_hpd_state, hpd);
                         g_ext_hpd_state = hpd;
-                        if (hpd)
-                            displayd_ext_reconnect();
+                        if (!hpd && !g_display_sleeping) {
+                            pthread_mutex_lock(&g_dcp_io_lock);
+                            (void)dcp_set_hpd(g_dcp, false);
+                            pthread_mutex_unlock(&g_dcp_io_lock);
+                        } else if (hpd && !g_display_sleeping) {
+                            if (displayd_ext_reconnect() != 0)
+                                g_ext_hpd_state = 0;
+                        }
                     }
                 }
             }
             for (int p = 0; p < BSP_USBPD_PORTS; p++) {
-                if ((u32)p == g_ext_pd_port)
+                if (p == g_ext_pd_port)
                     continue;
                 bsp_usbpd_port_t ps;
                 memset(&ps, 0, sizeof(ps));
@@ -1106,7 +1668,10 @@ static void* dcp_work_thread(void* arg) {
                     int atc_idx = p == 0 ? 0 : (p == 1 ? 1 : 3);
                     printf("displayd: port %d %s mode, init ATCPHY\n",
                             p, is_usb4 ? "USB4" : "TBT");
-                    if (atc_usb4_init_idx(atc_idx, is_usb4) == 0) {
+                    pthread_mutex_lock(&g_dcp_io_lock);
+                    int phy_rc = atc_usb4_init_idx(atc_idx, is_usb4);
+                    pthread_mutex_unlock(&g_dcp_io_lock);
+                    if (phy_rc == 0) {
                         int rr = bsp_acio_start(p, 1);
                         printf("displayd: port %d ACIO start rc=%d\n", p, rr);
                         if (rr == 0)
@@ -1228,8 +1793,10 @@ int main(int argc, char** argv) {
     fbd.init = fb_hw_init;
     fbd.get_info = fb_get_info;
     fbd.splash = fb_board_splash;
+    displayd_brightness_load();
     fbdisplayd_set_flush_rect(fb_flush_rect);
     fbdisplayd_set_dev_cntl(dp_audio_dev_cntl);
+    fbdisplayd_set_dev_cmd(displayd_dev_cmd);
     int r = fbdisplayd_run(&fbd, "/dev/disp0", 1280, 720, "", 0);
     if (r < 0)
         printf("displayd: fbdisplayd_run failed %d\n", r);

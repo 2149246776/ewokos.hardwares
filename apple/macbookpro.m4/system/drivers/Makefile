@@ -1,4 +1,4 @@
-all: ttyd net powerd displayd wlan soundd avdd
+all: ttyd net powerd displayd wlan soundd avdd mtphid kbdlightd
 	@echo "drivers done."
 
 ttyd:
@@ -22,6 +22,12 @@ soundd:
 avdd:
 	@$(MAKE) -C m4avdd
 
+mtphid:
+	@$(MAKE) -C mtphid
+
+kbdlightd:
+	@$(MAKE) -C kbdlightd
+
 clean:
 	@$(MAKE) -C ttyd clean
 	@$(MAKE) -C net clean
@@ -30,5 +36,7 @@ clean:
 	@$(MAKE) -C wlan clean
 	@$(MAKE) -C m4soundd clean
 	@$(MAKE) -C m4avdd clean
+	@$(MAKE) -C mtphid clean
+	@$(MAKE) -C kbdlightd clean
 
-.PHONY: all ttyd net powerd displayd wlan soundd avdd clean
+.PHONY: all ttyd net powerd displayd wlan soundd avdd mtphid kbdlightd clean
