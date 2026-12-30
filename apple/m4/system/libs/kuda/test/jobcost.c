@@ -61,6 +61,32 @@ static int ksweep(const char *name, CUfunction fn, int grid, int block,
         return 0;
 }
 
+/* ksweep twin that also reports weight GB/s: bytes is the per-launch
+   weight traffic, so the batched slope converts directly to bandwidth */
+static int ksweep_bw(const char *name, CUfunction fn, int grid, int block,
+                     void **args, int N, double bytes)
+{
+        for (int i = 0; i < 4; i++)
+                CHECK(kuLaunchKernel(fn, grid, 1, 1, block, 1, 1,
+                                     0, NULL, args, NULL));
+        CHECK(kuCtxSynchronize());
+        double best = 1e30;
+        for (int rep = 0; rep < 3; rep++) {
+                double t0 = now_ms();
+                for (int i = 0; i < N; i++)
+                        CHECK(kuLaunchKernel(fn, grid, 1, 1, block, 1, 1,
+                                             0, NULL, args, NULL));
+                CHECK(kuCtxSynchronize());
+                double dt = now_ms() - t0;
+                if (dt < best)
+                        best = dt;
+        }
+        printf("kcost %-22s N=%d: %.3f ms, %.1f us/launch, %.1f GB/s weights\n",
+               name, N, best, best * 1e3 / N,
+               bytes * N / (best * 1e-3) / 1e9);
+        return 0;
+}
+
 static CUfunction getf(CUmodule mod, const char *name)
 {
         CUfunction f = NULL;
@@ -434,10 +460,77 @@ int main(int argc, char **argv)
                         if (ksweep("vec_add n=1024 ctl", fn, 4, 256, p, 128))
                                 return 1;
                 }
+                /* Phase-1 wide-load gate: q4k_gemv_sk_w vs q4k_gemv_sk at the
+                   EXACT Llama-3.2-1B Q4_K_M decode shapes (E=2048 FF=8192 kv
+                   rows=512; nb=8/32 so llm.c's S rule gives S=8 for every
+                   shape, n=nr*S).  ABBA order per shape so drift cannot fake
+                   a winner.  Runs before the big-buffer wall block so the
+                   gate numbers survive even if that block wedges. */
+                {
+                        CUfunction fw = getf(mod, "q4k_gemv_sk_w");
+                        CUfunction fb = getf(mod, "q4k_gemv_sk");
+                        if (fw && fb) {
+                                const struct { const char *nm; int nr, kk; } shp[] = {
+                                        { "q/o 2048x2048", 2048, 2048 },
+                                        { "k/v 512x2048", 512, 2048 },
+                                        { "gate/up 8192x2048", 8192, 2048 },
+                                        { "down 2048x8192", 2048, 8192 },
+                                };
+                                int S = 8;
+                                for (int s = 0; s < 4; s++) {
+                                        int nr = shp[s].nr, kk = shp[s].kk;
+                                        double wb = (double)nr * (kk / 256) * 144;
+                                        CUdeviceptr W = dbuf((size_t)wb, 0);
+                                        CUdeviceptr x = dbuf((size_t)kk * 4, 1);
+                                        CUdeviceptr part = dbuf((size_t)nr * S * 4, 1);
+                                        if (!W || !x || !part) {
+                                                printf("jobcost: llama-shape alloc failed\n");
+                                                return 1;
+                                        }
+                                        void *p[6] = { &W, &x, &part, &nr, &kk, &S };
+                                        int grid = (nr * S + 255) / 256;
+                                        char nm[64];
+                                        snprintf(nm, sizeof(nm), "sk   %s", shp[s].nm);
+                                        if (ksweep_bw(nm, fb, grid, 256, p, 128, wb))
+                                                return 1;
+                                        snprintf(nm, sizeof(nm), "sk_w %s", shp[s].nm);
+                                        if (ksweep_bw(nm, fw, grid, 256, p, 128, wb))
+                                                return 1;
+                                        if (ksweep_bw(nm, fw, grid, 256, p, 128, wb))
+                                                return 1;
+                                        snprintf(nm, sizeof(nm), "sk   %s", shp[s].nm);
+                                        if (ksweep_bw(nm, fb, grid, 256, p, 128, wb))
+                                                return 1;
+                                        kuMemFree(W); kuMemFree(x); kuMemFree(part);
+                                }
+                        }
+                }
+                /* safe-size streaming wall: 1M floats/buffer (4MBx3), the
+                   suite-proven grid; valid now_ms timing unlike the suite's
+                   quantized perf timer.  Same-run reference for the gate. */
+                {
+                        int bn = 1024 * 1024;
+                        CUdeviceptr ba = dbuf((size_t)bn * 4, 1);
+                        CUdeviceptr bb = dbuf((size_t)bn * 4, 1);
+                        CUdeviceptr bc = dbuf((size_t)bn * 4, 1);
+                        if (ba && bb && bc && fn) {
+                                void *p[4] = { &ba, &bb, &bc, &bn };
+                                int grid = (bn + 255) / 256;
+                                if (ksweep_bw("wall vec_add 4MBx3", fn, grid,
+                                              256, p, 32, 3.0 * bn * 4))
+                                        return 1;
+                        }
+                        if (ba) kuMemFree(ba);
+                        if (bb) kuMemFree(bb);
+                        if (bc) kuMemFree(bc);
+                }
                 /* streaming bandwidth wall: a large vec_add (read a,b write c)
                    gives the achievable DRAM rate to compare against the ~16
-                   GB/s the split-K GEMV reaches on its weight traffic. */
-                {
+                   GB/s the split-K GEMV reaches on its weight traffic.
+                   Opt-in (argv[2]="bw"): the 8MBx3 / 8192-wg launch is the
+                   suspect in a mid-run board wedge; keep it out of the
+                   default gate run. */
+                if (argc > 2 && strcmp(argv[2], "bw") == 0) {
                         int bn = 2 * 1024 * 1024; /* 2M floats = 8 MB/buffer */
                         CUdeviceptr ba = dbuf((size_t)bn * 4, 1);
                         CUdeviceptr bb = dbuf((size_t)bn * 4, 1);

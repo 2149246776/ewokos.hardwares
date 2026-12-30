@@ -109,8 +109,15 @@ KUDACC_SRC = $(wildcard $(KUDACC_DIR)/src/*.c $(KUDACC_DIR)/src/kfe/*.c \
 	$(KUDACC_DIR)/backends/m4/*.c)
 M4COMP_SRC = $(wildcard $(M4COMP)/m4_pglc.c $(M4COMP)/m4_blob.c \
 	$(M4COMP)/src/asahi/compiler/*.c)
+# The shared NIR frontend is part of the compiler too: a vectorizer or
+# lowering fix there must regenerate the image, not leave a stale one.
+M4FE_SRC = $(wildcard \
+	$(ewokos)/projects/opengl/libs/gles/pglcompiler/mesa/src/compiler/nir/*.c \
+	$(ewokos)/projects/opengl/libs/gles/pglcompiler/mesa/src/compiler/glsl/*.c \
+	$(ewokos)/projects/opengl/libs/gles/pglcompiler/mesa/src/compiler/*.c \
+	$(ewokos)/projects/opengl/libs/gles/pglcompiler/*.c)
 $(IMAGE): $(OPS_CU) $(CORE_DIR)/../../scripts/ops_all.cu $(KUDACC_SRC) \
-		$(M4COMP_SRC) include/m4_kuda_image.h
+		$(M4COMP_SRC) $(M4FE_SRC) include/m4_kuda_image.h
 	@mkdir -p $(dir $@)
 	$(MAKE) -C $(KUDACC_DIR) bin/kudacc bin/kudacc-m4 \
 		CC=cc HOST_CC=$(HOST_CC) HOST_CXX=$(HOST_CXX) AR=ar
