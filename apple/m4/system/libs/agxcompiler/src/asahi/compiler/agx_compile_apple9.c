@@ -626,6 +626,11 @@ apple9_instruction_is_in_subset(nir_instr *instr, bool graphics)
              op == nir_intrinsic_load_subgroup_invocation ||
              op == nir_intrinsic_load_subgroup_id ||
              op == nir_intrinsic_load_subgroup_size ||
+             op == nir_intrinsic_shuffle_xor ||
+             op == nir_intrinsic_shuffle_up ||
+             op == nir_intrinsic_shuffle_down ||
+             op == nir_intrinsic_shuffle ||
+             op == nir_intrinsic_read_invocation ||
              op == nir_intrinsic_load_ssbo || op == nir_intrinsic_load_ubo ||
              op == nir_intrinsic_store_ssbo ||
              op == nir_intrinsic_ssbo_atomic ||
@@ -1767,6 +1772,64 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
       } else if (subgroup_size) {
          /* Native Metal materializes the architectural SIMD width. */
          value = apple9_dag_imm(lower, 32);
+      } else if (intr && (intr->intrinsic == nir_intrinsic_shuffle_xor ||
+                          intr->intrinsic == nir_intrinsic_shuffle_up ||
+                          intr->intrinsic == nir_intrinsic_shuffle_down)) {
+         /* Fail-closed intake: 32-bit exchange with a compile-time-constant
+          * lane delta, which is uniform across the SIMD group by
+          * construction.  Runtime/divergent deltas keep the static reject
+          * (agx_lower_divergent_shuffle.c is the reference if ever needed).
+          * The full-SIMD window matches the 32-lane subgroup the launcher
+          * dispatches; quad-window forms stay unadmitted. */
+         if (scalar.def->bit_size != 32 ||
+             intr->src[0].ssa->bit_size != 32 ||
+             intr->src[1].ssa->bit_size != 32 ||
+             !nir_src_is_const(intr->src[1])) {
+            lower->reason =
+               "Apple9 shuffle requires a constant 32-bit lane delta";
+            return AGX_APPLE9_VREG_INVALID;
+         }
+         uint32_t data = apple9_lower_dag_scalar(lower,
+            nir_get_scalar(intr->src[0].ssa, scalar.comp));
+         if (data == AGX_APPLE9_VREG_INVALID)
+            return data;
+         uint32_t lane = apple9_dag_imm(lower, nir_src_as_uint(intr->src[1]));
+         const unsigned variant =
+            intr->intrinsic == nir_intrinsic_shuffle_xor ? 1 :
+            intr->intrinsic == nir_intrinsic_shuffle_up ? 2 : 3;
+         const uint32_t shuffle_srcs[2] = {data, lane};
+         /* The lane delta is a compile-time constant: carry it in the
+          * immediate (bits 16..23) so the packer emits src1 as an ALU
+          * immediate, exactly as the full driver's agx_immediate() xor
+          * delta (agx_compile.c quad_swap_*).  A register-encoded delta
+          * mis-selects lanes on the device. */
+         value = apple9_dag_emit(lower, AGX_APPLE9_VIR_SHUFFLE,
+            AGX_APPLE9_ENC_SHUFFLE, shuffle_srcs, 2,
+            variant | AGX_APPLE9_SHUFFLE_SIMD |
+            ((nir_src_as_uint(intr->src[1]) & 0xffu) << 16));
+      } else if (intr && intr->intrinsic == nir_intrinsic_read_invocation) {
+         /* Index-form shuffle (read_invocation): the lane ID is a uniform
+          * runtime register, matching the full driver's agx_shuffle_to
+          * (agx_compile.c).  Diagnostic path to characterize the index
+          * variant on the device. */
+         if (scalar.def->bit_size != 32 ||
+             intr->src[0].ssa->bit_size != 32 ||
+             intr->src[1].ssa->bit_size != 32) {
+            lower->reason = "Apple9 read_invocation requires 32-bit operands";
+            return AGX_APPLE9_VREG_INVALID;
+         }
+         uint32_t data = apple9_lower_dag_scalar(lower,
+            nir_get_scalar(intr->src[0].ssa, scalar.comp));
+         if (data == AGX_APPLE9_VREG_INVALID)
+            return data;
+         uint32_t lane = apple9_lower_dag_scalar(lower,
+            nir_get_scalar(intr->src[1].ssa, 0));
+         if (lane == AGX_APPLE9_VREG_INVALID)
+            return lane;
+         const uint32_t shuffle_srcs[2] = {data, lane};
+         value = apple9_dag_emit(lower, AGX_APPLE9_VIR_SHUFFLE,
+            AGX_APPLE9_ENC_SHUFFLE, shuffle_srcs, 2,
+            0 | AGX_APPLE9_SHUFFLE_SIMD);
       } else if (nir_def_instr_type(scalar.def) == nir_instr_type_intrinsic &&
                  nir_def_as_intrinsic(scalar.def)->intrinsic ==
                     nir_intrinsic_load_num_workgroups) {

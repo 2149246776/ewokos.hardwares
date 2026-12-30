@@ -381,6 +381,138 @@ static int run_q4k_gemv_sk_w(CUmodule mod)
 	return 0;
 }
 
+/* SIMD-reduced split-K twin: one 32-lane group per row, S=32 fixed, lane 0
+ * stores y[row] (no part buffer / reduce launch).  Same N/K matrix and
+ * tolerance reference as sk_w; tree association over 32 chunks is not
+ * bit-exact to the serial reduce.  Guard words past y must stay untouched. */
+static int run_q4k_gemv_sk_ws(CUmodule mod)
+{
+	static const int cases[][2] = {
+		{ 1, 256 }, { 2, 256 }, { 3, 2048 }, { 17, 2048 },
+		{ 33, 256 }, { 257, 2048 }, { 130, 2048 },
+		{ 33, 5632 }, { 2048, 5632 }, { 3, 8192 }, { 3, 8448 },
+		{ 5, 2816 }
+	};
+	CUfunction fn;
+	if (!optional_fn(mod, "q4k_gemv_sk_ws", &fn))
+		return 0;
+	for (unsigned c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+		int n = cases[c][0], k = cases[c][1];
+		int nb = k / 256;
+		size_t wn = (size_t)n * nb * 144;
+		uint8_t *w = malloc(wn);
+		float *x = malloc((size_t)k * sizeof(*x));
+		float *out = malloc(((size_t)n + 8) * sizeof(*out));
+		float *ref = malloc((size_t)n * sizeof(*ref));
+		float *tols = malloc((size_t)n * sizeof(*tols));
+		if (!w || !x || !out || !ref || !tols)
+			return 1;
+		for (size_t i = 0; i < wn; i++)
+			w[i] = (uint8_t)(i * 37u + 11u);
+		for (size_t i = 0; i < wn; i += 144) {
+			w[i] = 0x00; w[i + 1] = 0x3c;
+			w[i + 2] = 0x00; w[i + 3] = 0x38;
+		}
+		for (int i = 0; i < k; i++)
+			x[i] = (float)(i % 251 - 125) * 0.005f;
+		q4k_reference(w, x, ref, tols, n, k);
+		uint32_t gword = 0x7fc00123u;
+		for (int i = 0; i < 8; i++)
+			memcpy(&out[n + i], &gword, 4);
+		CUdeviceptr dw, dx, dy;
+		CHECK(kuMemAlloc(&dw, wn));
+		CHECK(kuMemAlloc(&dx, (size_t)k * sizeof(float)));
+		CHECK(kuMemAlloc(&dy, ((size_t)n + 8) * sizeof(float)));
+		CHECK(kuMemcpyHtoD(dw, w, wn));
+		CHECK(kuMemcpyHtoD(dx, x, (size_t)k * sizeof(float)));
+		CHECK(kuMemcpyHtoD(dy, out, ((size_t)n + 8) * sizeof(float)));
+		void *args[] = { &dw, &dx, &dy, &n, &k };
+		CHECK(kuLaunchKernel(fn, (n * 32 + 255) / 256, 1, 1,
+		                     256, 1, 1, 0, NULL, args, NULL));
+		CHECK(kuCtxSynchronize());
+		CHECK(kuMemcpyDtoH(out, dy, ((size_t)n + 8) * sizeof(float)));
+		for (int i = 0; i < 8; i++) {
+			uint32_t gy;
+			memcpy(&gy, &out[n + i], 4);
+			if (gy != gword) {
+				klog("q4k_gemv_sk_ws guard N=%d K=%d i=%d: y=%x\n",
+				     n, k, i, gy);
+				return 1;
+			}
+		}
+		for (int i = 0; i < n; i++) {
+			float tol = tols[i];
+			if (fabs(out[i] - ref[i]) > tol) {
+				klog("q4k_gemv_sk_ws mismatch N=%d K=%d row=%d: got=%f expected=%f tol=%f\n",
+				     n, k, i, out[i], ref[i], tol);
+				return 1;
+			}
+		}
+		kuMemFree(dw);
+		kuMemFree(dx);
+		kuMemFree(dy);
+		free(w); free(x); free(out); free(ref); free(tols);
+		klog("q4k_gemv_sk_ws N=%d K=%d: OK\n", n, k);
+	}
+	return 0;
+}
+
+/* Shuffle lane-pattern probe: butterfly sum over each 32-lane SIMD group
+ * and a single xor-1 exchange.  512 threads = 2 workgroups x 8 groups, so a
+ * quad-window (4-lane) or workgroup-wide misinterpretation both fail. */
+static int run_shuffle_probe(CUmodule mod)
+{
+	enum { N = 512 };
+	CUfunction fn;
+	if (!optional_fn(mod, "shuffle_probe", &fn))
+		return 0;
+	int a[N], y[N + 8], z[N + 8];
+	uint32_t gword = 0x7fc00123u;
+	for (int t = 0; t < N; t++)
+		a[t] = t * 3 + 1;
+	for (int i = 0; i < 8; i++) {
+		memcpy(&y[N + i], &gword, 4);
+		memcpy(&z[N + i], &gword, 4);
+	}
+	CUdeviceptr da, dy, dz;
+	CHECK(kuMemAlloc(&da, sizeof(a)));
+	CHECK(kuMemAlloc(&dy, sizeof(y)));
+	CHECK(kuMemAlloc(&dz, sizeof(z)));
+	CHECK(kuMemcpyHtoD(da, a, sizeof(a)));
+	CHECK(kuMemcpyHtoD(dy, y, sizeof(y)));
+	CHECK(kuMemcpyHtoD(dz, z, sizeof(z)));
+	void *args[] = { &da, &dy, &dz };
+	CHECK(kuLaunchKernel(fn, 2, 1, 1, 256, 1, 1, 0, NULL, args, NULL));
+	CHECK(kuCtxSynchronize());
+	CHECK(kuMemcpyDtoH(y, dy, sizeof(y)));
+	CHECK(kuMemcpyDtoH(z, dz, sizeof(z)));
+	for (int i = 0; i < 8; i++) {
+		uint32_t gy, gz;
+		memcpy(&gy, &y[N + i], 4);
+		memcpy(&gz, &z[N + i], 4);
+		if (gy != gword || gz != gword) {
+			klog("shuffle_probe guard i=%d: y=%x z=%x\n", i, gy, gz);
+			return 1;
+		}
+	}
+	for (int t = 0; t < N; t++) {
+		int base = t & ~31, sum = 0;
+		for (int l = 0; l < 32; l++)
+			sum += a[base + l];
+		int peer = a[base + ((t & 31) ^ 1)];
+		if (y[t] != sum || z[t] != peer) {
+			klog("shuffle_probe t=%d: y=%d want=%d z=%d want=%d\n",
+			     t, y[t], sum, z[t], peer);
+			return 1;
+		}
+	}
+	kuMemFree(da);
+	kuMemFree(dy);
+	kuMemFree(dz);
+	klog("shuffle_probe N=%d: OK\n", N);
+	return 0;
+}
+
 static void q6k_reference(const uint8_t *w, const float *x, float *y, float *tol, int n, int k)
 {
 	int nb = k / 256;
@@ -1319,6 +1451,7 @@ int main(int argc, char **argv)
 	if (run_vec_add(mod, 0) || run_vec_add(mod, 4) ||
 	    run_eltwise_chain(mod) || run_rope(mod) || run_gelu(mod) ||
 	    run_q4k_gemv(mod) || run_q4k_gemv_sk_w(mod) ||
+	    run_shuffle_probe(mod) || run_q4k_gemv_sk_ws(mod) ||
 	    run_q6k_gemv(mod) || run_q6k_row(mod) ||
 	    run_q6k_roww(mod) || run_q6k_gemvw(mod) ||
 	    run_q5k_row(mod) || run_scale_f32(mod) ||

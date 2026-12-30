@@ -505,6 +505,54 @@ int main(int argc, char **argv)
                                 }
                         }
                 }
+                /* Phase-2 SIMD-reduce gate: q4k_gemv_sk_ws (one 32-lane group
+                   per row, S=32, shuffle-xor tree, lane-0 store; no part
+                   buffer / reduce launch) vs sk_w at the same exact decode
+                   shapes, ABBA.  Weight traffic identical; the lever is the
+                   removed part round-trip + reduce launch. */
+                {
+                        CUfunction fs = getf(mod, "q4k_gemv_sk_ws");
+                        CUfunction fw = getf(mod, "q4k_gemv_sk_w");
+                        if (fs && fw) {
+                                const struct { const char *nm; int nr, kk; } shp[] = {
+                                        { "q/o 2048x2048", 2048, 2048 },
+                                        { "k/v 512x2048", 512, 2048 },
+                                        { "gate/up 8192x2048", 8192, 2048 },
+                                        { "down 2048x8192", 2048, 8192 },
+                                };
+                                int S = 8;
+                                for (int s = 0; s < 4; s++) {
+                                        int nr = shp[s].nr, kk = shp[s].kk;
+                                        double wb = (double)nr * (kk / 256) * 144;
+                                        CUdeviceptr W = dbuf((size_t)wb, 0);
+                                        CUdeviceptr x = dbuf((size_t)kk * 4, 1);
+                                        CUdeviceptr part = dbuf((size_t)nr * S * 4, 1);
+                                        CUdeviceptr y = dbuf((size_t)nr * 4, 1);
+                                        if (!W || !x || !part || !y) {
+                                                printf("jobcost: llama-shape alloc failed\n");
+                                                return 1;
+                                        }
+                                        void *pw[6] = { &W, &x, &part, &nr, &kk, &S };
+                                        void *ps[5] = { &W, &x, &y, &nr, &kk };
+                                        int gw = (nr * S + 255) / 256;
+                                        int gs = (nr * 32 + 255) / 256;
+                                        char nm[64];
+                                        snprintf(nm, sizeof(nm), "sk_w  %s", shp[s].nm);
+                                        if (ksweep_bw(nm, fw, gw, 256, pw, 128, wb))
+                                                return 1;
+                                        snprintf(nm, sizeof(nm), "sk_ws %s", shp[s].nm);
+                                        if (ksweep_bw(nm, fs, gs, 256, ps, 128, wb))
+                                                return 1;
+                                        if (ksweep_bw(nm, fs, gs, 256, ps, 128, wb))
+                                                return 1;
+                                        snprintf(nm, sizeof(nm), "sk_w  %s", shp[s].nm);
+                                        if (ksweep_bw(nm, fw, gw, 256, pw, 128, wb))
+                                                return 1;
+                                        kuMemFree(W); kuMemFree(x);
+                                        kuMemFree(part); kuMemFree(y);
+                                }
+                        }
+                }
                 /* safe-size streaming wall: 1M floats/buffer (4MBx3), the
                    suite-proven grid; valid now_ms timing unlike the suite's
                    quantized perf timer.  Same-run reference for the gate. */

@@ -7,6 +7,7 @@
 #include "pglcompiler_frontend.h"
 #include "pglcompiler.h"
 #include "agx_compile_apple9.h"
+#include "agx_nir.h"
 #include "compiler/nir/nir_builder.h"
 
 #include <stdio.h>
@@ -326,6 +327,15 @@ m4_pglc_compile_compute(const char *src, unsigned version, bool is_es,
          }
       }
    }
+
+   /* Subgroup lowering before Apple9 codegen: scalarizes vector exchanges
+    * and expands the vote/ballot/scan forms the engine does not carry.
+    * The apple9 variant keeps shuffle_xor/up/down native (the full-driver
+    * variant would round them through read_invocation, which the subset
+    * declines); they reach the DAG's constant-delta SHUFFLE intake.
+    * Anything still unsupported keeps the engine's static-reason reject
+    * (fail-closed). */
+   (void)agx_nir_lower_subgroups_apple9(nir);
 
    /* Driver-style optimization loop.  The shared FE only links and lowers IO;
     * a gallium driver's nir_optimize() never runs on this route, so do the
