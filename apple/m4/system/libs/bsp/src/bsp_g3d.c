@@ -567,7 +567,8 @@ static int32_t bsp_g3d_draw_v2(int32_t prog_handle, ewokos_addr_t fb_phy,
 		int32_t w, int32_t h, uint32_t stride, uint32_t fmt, uint32_t mode,
 		uint32_t nverts, ewokos_addr_t pos_phy, ewokos_addr_t z_phy,
 		uint32_t z_stride, uint8_t first_frame, uint32_t clear_rgba,
-		const void *unif, uint32_t num_uniforms, const void *ctex)
+		const void *unif, uint32_t num_uniforms, const void *ctex,
+		const void *ext)
 {
 	const g3d_prog_t *p = &g_progs[prog_handle];
 	const m4_pgl_blob2_t *b = &p->b2;
@@ -686,9 +687,23 @@ static int32_t bsp_g3d_draw_v2(int32_t prog_handle, ewokos_addr_t fb_phy,
 	uint32_t kind = b->hdr.geom_kind;
 	jobs[1].shader_id = p->sid[1];
 	if(kind == 7u) {
-		/* pixel-ordered: one lane per pixel, grid over the target */
-		jobs[1].gx = ((uint32_t)w + 15u) / 16u;
-		jobs[1].gy = ((uint32_t)h + 15u) / 16u;
+		/* pixel-ordered: one lane per pixel; when the client supplies a
+		   valid dispatch window the grid covers only that sub-rectangle
+		   (the kernel maps window coordinates back via uDispatchOffset). */
+		uint32_t dw = (uint32_t)w, dh = (uint32_t)h;
+		if(ext != NULL) {
+			const g2d_pgl_ext_t *e = (const g2d_pgl_ext_t *)ext;
+			if(e->dispatch_w > 0 && e->dispatch_h > 0 &&
+					e->dispatch_x >= 0 && e->dispatch_y >= 0 &&
+					e->dispatch_x <= w && e->dispatch_y <= h &&
+					e->dispatch_w <= w - e->dispatch_x &&
+					e->dispatch_h <= h - e->dispatch_y) {
+				dw = (uint32_t)e->dispatch_w;
+				dh = (uint32_t)e->dispatch_h;
+			}
+		}
+		jobs[1].gx = (dw + 15u) / 16u;
+		jobs[1].gy = (dh + 15u) / 16u;
 	} else {
 		uint32_t tpw = b->hdr.geom_tpw ? b->hdr.geom_tpw : 1u;
 		jobs[1].gx = (ntris + tpw - 1u) / tpw;
@@ -770,7 +785,7 @@ int32_t bsp_g3d_draw(ewokos_addr_t fb_phy, int32_t w, int32_t h,
 {
 	(void)fs_id; (void)color; (void)rb_swap; (void)depth_func;
 	(void)depth_mask; (void)blend_en; (void)cull_en; (void)clear_z;
-	(void)ext; (void)tex;
+	(void)tex;
 
 	if(fmt != G2D_PGL_FMT_RGBA8 || mode != G2D_PGL_MODE_TRIANGLES ||
 			prog_handle < 0 || prog_handle >= M4_G3D_MAX_PROGS ||
@@ -779,7 +794,7 @@ int32_t bsp_g3d_draw(ewokos_addr_t fb_phy, int32_t w, int32_t h,
 	if(g_progs[prog_handle].v2)
 		return bsp_g3d_draw_v2(prog_handle, fb_phy, w, h, stride, fmt,
 				mode, nverts, pos_phy, z_phy, z_stride, first_frame,
-				clear_rgba, unif, num_uniforms, ctex);
+				clear_rgba, unif, num_uniforms, ctex, ext);
 	const m4_pgl_blob_t b = g_progs[prog_handle].b;
 	if(b.geom_kind == 0)
 		return bsp_g3d_draw_fs(&b, fb_phy, w, h, stride, fmt, mode,

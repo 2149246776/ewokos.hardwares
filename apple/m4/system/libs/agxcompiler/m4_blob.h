@@ -16,7 +16,7 @@
  *   body 28B:          77 00 2a 41 00 00 00 00
  *                      77 01 <entry word> 00 00 00 02
  *                      80 00 f7 00 2a 00 00 00
- *                      00 00 00 <atomic frame size>
+ *                      00 00 00 <frame size, 16-bit LE>
  *   argument_word x(2N+2): dst=i, src=18+i, wait=false (0x0b instruction,
  *                      moves reg18+ into the main's argument window)
  *   branch 10B:        0f 00 54 + 48-bit LE disp (relative to the branch
@@ -48,14 +48,17 @@ size_t m4_blob_launch_body_offset(unsigned resource_count);
 
 /* Synthesize a launch blob. entry_offset must be 64B-aligned and < 0x8000
  * (the 9-bit entry-word field); pass 0 when the runtime assigns it later.
- * atomic_frame_size is profile->atomic_frame_size (4 when the shader uses
- * atomics, 0 otherwise) and fills the launch's body trailing byte (field at
- * body offset 23); a shader with atomics never retires without it.
+ * frame_size is the per-thread frame byte count at body bytes 23-24
+ * (16-bit LE): declare max(profile->atomic_frame_size, profile->scratch_size)
+ * so both the atomic-return frame (4 when the shader uses atomics; a shader
+ * with atomics never retires without it) and the register-spill scratch
+ * frame are reserved. Device-verified: an undersized frame corrupts
+ * SAVE/FILL spill data, and scratch > 255B needs the second byte.
  * resource_count <= 18. Returns a malloc-backed blob (caller frees) or NULL
  * on invalid arguments / OOM. All VA literals are zero placeholders patched
  * per dispatch by agx_dispatch_kllm. */
 uint8_t *m4_blob_launch(unsigned resource_count, uint32_t entry_offset,
-                        uint16_t atomic_frame_size, size_t *out_size);
+                        uint16_t frame_size, size_t *out_size);
 
 /* Rewrite the entry word of a synthesized launch in place (runtime shader
  * registration). Returns false on invalid entry_offset. */

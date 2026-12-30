@@ -41,10 +41,10 @@ entry_word(uint8_t out[8], uint32_t entry_offset)
 }
 
 uint8_t *
-m4_blob_launch(unsigned n, uint32_t entry_offset, uint16_t atomic_frame_size,
+m4_blob_launch(unsigned n, uint32_t entry_offset, uint16_t frame_size,
                size_t *out_size)
 {
-   if (n > AGX_APPLE9_COMPUTE_MAX_RESOURCES || atomic_frame_size > 0xffu)
+   if (n > AGX_APPLE9_COMPUTE_MAX_RESOURCES)
       return NULL;
    size_t sz = m4_blob_launch_size(n);
    uint8_t *b = (uint8_t *)calloc(1, sz);
@@ -74,9 +74,15 @@ m4_blob_launch(unsigned n, uint32_t entry_offset, uint16_t atomic_frame_size,
       return NULL;
    }
    memcpy(b + off + 16, body2, sizeof(body2));
-   /* body byte 23 = the launch's atomic frame size field: a shader with
-    * atomics never retires when it is 0 (device-verified). */
-   b[off + 16 + 7] = (uint8_t)atomic_frame_size;
+   /* body bytes 23-24 = the launch's per-thread frame size, a 16-bit LE
+    * byte count covering the atomic-return frame AND the register-spill
+    * scratch frame. Device-verified with a controlled spilling probe:
+    * frame 0 corrupts SAVE/FILL data (wrong results, cross-thread scratch
+    * aliasing), the exact scratch byte count restores bit-exact results,
+    * and 320B needs the second byte (0x140 -> 40 01) - a single-byte field
+    * truncates it. A shader with atomics never retires when it is 0. */
+   b[off + 16 + 7] = (uint8_t)(frame_size & 0xffu);
+   b[off + 16 + 8] = (uint8_t)(frame_size >> 8);
    off += M4_LAUNCH_BODY_BYTES;
 
    /* argument words: move reg18+i into argument window slot i. The first

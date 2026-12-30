@@ -142,7 +142,15 @@ m4_pglc_compile_compute(const char *src, unsigned version, bool is_es,
 {
    memset(out, 0, sizeof(*out));
    struct pglc_fe_shaders *sh = NULL;
-   if (!pglc_fe_compile_compute_profile(src, &agx_nir_options, version, is_es,
+   /* Graphics-origin kernels (generated fullscreen/raster/xform kernels carry
+    * the marker comment) are fragment/vertex shaders wrapped as compute; let
+    * the math lowering pick the graphics-stage sincos reduction.  The option
+    * is read while the shared frontend still owns the shader, so the stack
+    * copy's lifetime (this function) covers every use. */
+   struct nir_shader_compiler_options opts = agx_nir_options;
+   if (strstr(src, "// pglc_gfx_math:1"))
+      opts.agx_graphics_math = true;
+   if (!pglc_fe_compile_compute_profile(src, &opts, version, is_es,
                                         16, 0, &sh, log, logsz))
       return false;
    nir_shader *nir = pglc_fe_nir(sh, PGLC_STAGE_COMPUTE);
@@ -319,6 +327,24 @@ m4_pglc_compile_compute(const char *src, unsigned version, bool is_es,
       }
    }
 
+   /* Driver-style optimization loop.  The shared FE only links and lowers IO;
+    * a gallium driver's nir_optimize() never runs on this route, so do the
+    * basic SSA/control-flow cleanup here before Apple9 codegen. */
+   bool opt_progress;
+   do {
+      opt_progress = false;
+      if (nir_opt_algebraic(nir)) opt_progress = true;
+      if (nir_opt_remove_phis(nir)) opt_progress = true;
+      if (nir_opt_if(nir, nir_opt_if_optimize_phi_true_false)) opt_progress = true;
+      if (nir_opt_dead_cf(nir)) opt_progress = true;
+      if (nir_opt_copy_prop(nir)) opt_progress = true;
+      if (nir_opt_cse(nir)) opt_progress = true;
+      if (nir_opt_constant_folding(nir)) opt_progress = true;
+      if (nir_opt_undef(nir)) opt_progress = true;
+      if (nir_opt_loop_unroll(nir)) opt_progress = true;
+      if (nir_opt_dce(nir)) opt_progress = true;
+   } while (opt_progress);
+
    struct agx_shader_part part;
    struct agx_apple9_compute_profile profile;
    const char *reason = NULL;
@@ -345,4 +371,76 @@ m4_pglc_shader_free(struct m4_pglc_shader *s)
 {
    free(s->binary);
    memset(s, 0, sizeof(*s));
+}
+
+/* Shared-frontend compute entry point (pglcompiler.h): the FE's weak
+ * pglc_compile_compute_real fallback references pglc_compile_compute_raw,
+ * so the backend archive must carry it for host-only links (kudacc-m4).
+ * Always compiles for real through the Apple9 engine - the host tool has
+ * no fixed-kernel table.  The stage owns a COPY of the binary so the
+ * generic free path (free(code) + free(uniform_bindings)) applies; backend
+ * stays NULL.  pglc_compile_compute_real / pglc_program_free are NOT
+ * defined here: the device m4pglc archive (m4_pglc_be.o) owns the strong
+ * definitions, and libvulkan merges both archives - duplicates would
+ * collide at link time. */
+static bool
+m4_fill_compute_program(const char *cs_src, struct pglc_program *res)
+{
+   if (!res)
+      return false;
+   memset(res, 0, sizeof(*res));
+   if (!cs_src) {
+      snprintf(res->log, sizeof(res->log),
+               "m4pglc: compute source is required");
+      return false;
+   }
+   struct m4_pglc_shader sh;
+   if (!m4_pglc_compile_compute(cs_src, 310, true, false, &sh,
+                                res->log, sizeof(res->log)))
+      return false;
+   struct pglc_stage *st = &res->stage[PGLC_STAGE_COMPUTE];
+   st->code = (uint32_t *)malloc(sh.binary_size);
+   if (!st->code) {
+      snprintf(res->log, sizeof(res->log), "m4pglc: out of memory");
+      m4_pglc_shader_free(&sh);
+      return false;
+   }
+   memcpy(st->code, sh.binary, sh.binary_size);
+   st->code_words = (sh.binary_size + 3u) / 4u;
+   st->uniform_blob_dwords = sh.uniform_blob_dwords;
+   for (int i = 0; i < 3; i++)
+      st->local_size[i] = sh.profile.local_size[i];
+   if (sh.num_uniforms) {
+      st->uniform_bindings = (struct pglc_uniform_binding *)calloc(
+         sh.num_uniforms, sizeof(struct pglc_uniform_binding));
+      if (!st->uniform_bindings) {
+         snprintf(res->log, sizeof(res->log), "m4pglc: out of memory");
+         free(st->code);
+         memset(st, 0, sizeof(*st));
+         m4_pglc_shader_free(&sh);
+         return false;
+      }
+      st->num_uniform_bindings = sh.num_uniforms;
+      for (uint32_t i = 0; i < sh.num_uniforms; i++) {
+         snprintf(st->uniform_bindings[i].name,
+                  sizeof(st->uniform_bindings[i].name), "%s",
+                  sh.uniforms[i].name);
+         st->uniform_bindings[i].dword_offset = sh.uniforms[i].dword_offset;
+         st->uniform_bindings[i].num_components = sh.uniforms[i].num_components;
+      }
+   }
+   m4_pglc_shader_free(&sh);
+   res->success = true;
+   return true;
+}
+
+/* Weak: the device m4pglc archive (m4_pglc_be.o) carries the strong
+ * fixed-kernel-aware definition; libvulkan merges both archives and both
+ * members get pulled (the device glue calls m4_pglc_compile_compute), so a
+ * strong duplicate here would collide at link time.  Host-only links
+ * (kudacc-m4) resolve the FE fallback reference to this definition. */
+__attribute__((weak)) bool
+pglc_compile_compute_raw(const char *cs_src, struct pglc_program *res)
+{
+   return m4_fill_compute_program(cs_src, res);
 }

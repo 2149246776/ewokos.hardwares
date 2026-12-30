@@ -136,8 +136,53 @@ static const struct m4_fs_kernel* find_fs_kernel_by_id(uint32_t id)
 	return NULL;
 }
 
-static bool fill_fs_stage(const struct m4_fs_kernel *k,
-			  struct pglc_stage *st, char *log, size_t logsz)
+static const struct m4_fs_kernel* find_fs_kernel_by_name(const char *name)
+{
+	for (unsigned i = 0; i < M4_FS_KERNEL_COUNT; i++)
+		if (strcmp(m4_fs_kernels[i].name, name) == 0)
+			return &m4_fs_kernels[i];
+	return NULL;
+}
+
+/* Vulkan fullscreen (geom_kind 0) kernels whose generated GLSL is the exact
+ * twin of a precompiled static FS kernel.  gpu_build_fs hands the transpiled
+ * text to pglc_compile_compute_raw; an exact FNV-1a match here routes it onto
+ * the same AGX_FS binary and v1 PGL blob the OpenGL apps dispatch through
+ * bsp_g3d_draw_fs (agx_dispatch_batch) instead of a dynamic compile + CL
+ * dispatch.  The uniform list renames the Vulkan transpiler's flattened
+ * Params-UBO members to the static kernel's dwords so gpu_device's
+ * gfx_pack_flat fills iResolution (20..22) and iTime (23) unchanged; dword 0
+ * and the texture metadata (4..19) are rewritten daemon-side.  Keyed by the
+ * exact generated text: any spirv_to_glsl.c change moves the hash and falls
+ * back to the dynamic compile, never to a mismatched binary. */
+static const struct m4_fs_unif tuner_vk_unif[] = {
+	{ "u0_0_m0", 20u, 3u },   /* Params.uResolution -> iResolution */
+	{ "u0_0_m1", 23u, 1u },   /* Params.uTime       -> iTime       */
+};
+
+struct m4_fs_vk_kernel {
+	uint64_t src_hash;        /* FNV-1a of the generated fullscreen GLSL */
+	const char *name;         /* static entry in m4_fs_kernels           */
+	const struct m4_fs_unif *unif;
+	uint32_t nunif;
+};
+
+static const struct m4_fs_vk_kernel m4_fs_vk_kernels[] = {
+	/* vktuner kTunerFs (tools/shader.py optimize + 32/30 budget) */
+	{ 0x92871a8c8df56318ULL, "tuner", tuner_vk_unif, ARRAY_SIZE(tuner_vk_unif) },
+};
+
+static const struct m4_fs_vk_kernel* find_fs_vk_kernel_by_hash(uint64_t hash)
+{
+	for (unsigned i = 0; i < ARRAY_SIZE(m4_fs_vk_kernels); i++)
+		if (m4_fs_vk_kernels[i].src_hash == hash)
+			return &m4_fs_vk_kernels[i];
+	return NULL;
+}
+
+static bool fill_fs_stage_unif(const struct m4_fs_kernel *k,
+			       const struct m4_fs_unif *unif, uint32_t nunif,
+			       struct pglc_stage *st, char *log, size_t logsz)
 {
 	st->code = (uint32_t *)malloc(sizeof(uint32_t));
 	if (!st->code) {
@@ -149,24 +194,30 @@ static bool fill_fs_stage(const struct m4_fs_kernel *k,
 	for (int i = 0; i < 3; i++)
 		st->local_size[i] = k->local[i];
 	st->uniform_blob_dwords = k->unif_dwords;
-	if (k->nunif) {
+	if (nunif) {
 		st->uniform_bindings = (struct pglc_uniform_binding *)calloc(
-			k->nunif, sizeof(struct pglc_uniform_binding));
+			nunif, sizeof(struct pglc_uniform_binding));
 		if (!st->uniform_bindings) {
 			free(st->code);
 			memset(st, 0, sizeof(*st));
 			snprintf(log, logsz, "m4pglc: out of memory");
 			return false;
 		}
-		st->num_uniform_bindings = k->nunif;
-		for (uint32_t i = 0; i < k->nunif; i++) {
-			strncpy(st->uniform_bindings[i].name, k->unif[i].name,
+		st->num_uniform_bindings = nunif;
+		for (uint32_t i = 0; i < nunif; i++) {
+			strncpy(st->uniform_bindings[i].name, unif[i].name,
 				PGLC_MAX_UNIF_NAME - 1);
-			st->uniform_bindings[i].dword_offset = k->unif[i].offset;
-			st->uniform_bindings[i].num_components = k->unif[i].components;
+			st->uniform_bindings[i].dword_offset = unif[i].offset;
+			st->uniform_bindings[i].num_components = unif[i].components;
 		}
 	}
 	return true;
+}
+
+static bool fill_fs_stage(const struct m4_fs_kernel *k,
+			  struct pglc_stage *st, char *log, size_t logsz)
+{
+	return fill_fs_stage_unif(k, k->unif, k->nunif, st, log, logsz);
 }
 
 /* ---- real FE + Apple9 compile (blob v2) ----------------------------------
@@ -260,7 +311,16 @@ static bool m4_real_compile(const char *src, struct pglc_stage *st,
 
 	size_t pre_n = 0;
 	uint8_t *pre = m4_blob_preamble(rc, &pre_n);
-	rs->launch = m4_blob_launch(rc, 0, rs->sh.profile.atomic_frame_size, &lsz);
+	/* The launch's per-thread frame field (body bytes 23-24, 16-bit LE)
+	 * must cover both the atomic-return frame and the register-spill
+	 * scratch frame: with an undersized frame the SAVE/FILL scratch
+	 * aliases and corrupts results (device-verified spilling probe), and
+	 * the heavy-spill raymarch raster wedged the kllm dispatch (stamp
+	 * stuck, kind-7 scene timeout). Declare the larger of the two. */
+	uint32_t frame_size = rs->sh.profile.atomic_frame_size;
+	if (rs->sh.profile.scratch_size > frame_size)
+		frame_size = rs->sh.profile.scratch_size;
+	rs->launch = m4_blob_launch(rc, 0, (uint16_t)frame_size, &lsz);
 	rs->main = (uint8_t *)malloc(rs->sh.main_size + pre_n);
 	if (!pre || !rs->launch || !rs->main ||
 	    pre_n != M4_BLOB_PREAMBLE_BYTES) {
@@ -366,6 +426,19 @@ bool pglc_compile_compute_raw(const char *cs_src,
 	}
 	const struct m4_kernel *k = find_kernel_by_src(cs_src);
 	if (!k) {
+		/* Vulkan fullscreen kernel that twins a precompiled static FS:
+		 * serve the static stage (backend NULL, one code word) so the
+		 * serializer emits the v1 PGL blob. */
+		const struct m4_fs_vk_kernel *vk =
+			find_fs_vk_kernel_by_hash(fs_src_hash(cs_src));
+		const struct m4_fs_kernel *fk =
+			vk ? find_fs_kernel_by_name(vk->name) : NULL;
+		if (fk && fill_fs_stage_unif(fk, vk->unif, vk->nunif,
+					     &res->stage[PGLC_STAGE_COMPUTE],
+					     res->log, sizeof(res->log))) {
+			res->success = true;
+			return true;
+		}
 		/* Not a fixed kernel: compile it for real (Vulkan GPU route). */
 		if (!m4_real_compile(cs_src, &res->stage[PGLC_STAGE_COMPUTE],
 				     res->log, sizeof(res->log)))

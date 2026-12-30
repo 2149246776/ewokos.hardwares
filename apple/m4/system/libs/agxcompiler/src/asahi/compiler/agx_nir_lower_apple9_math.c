@@ -89,6 +89,28 @@ lower_graphics_sincos(nir_builder *b, nir_def *x, bool cosine)
    return cosine ? result : nir_ixor(b, result, nir_iand_imm(b, x, 0x80000000));
 }
 
+/* Wrapped graphics-origin kernels (agx_graphics_math option, marked in the
+ * generated GLSL): same single-float reduction as lower_graphics_sincos but
+ * on the signed argument.  turns - floor(turns) is periodic, so q already
+ * carries the sign's quadrant: no fabs, no sin sign-bit fixup (saves the
+ * abs mask/imm and the final iand+ixor per call).  Host-verified against a
+ * double reference: worst-case absolute error is unchanged (~1e-4 at
+ * |x|=2000, ~1e-6 for tiny negative arguments), invisible at 8-bit color. */
+static nir_def *
+lower_wrapped_graphics_sincos(nir_builder *b, nir_def *x, bool cosine)
+{
+   nir_def *turns = nir_fmul_imm(b, x, 0x1.45f306p-3f);
+   nir_def *q = nir_fmul_imm(b, nir_fsub(b, turns, nir_ffloor(b, turns)), 4.0f);
+   if (cosine) {
+      q = nir_fadd_imm(b, q, 1.0f);
+      q = nir_bcsel(b, nir_fge_imm(b, q, 4.0f), nir_fadd_imm(b, q, -4.0f), q);
+   }
+   nir_def *p = nir_bcsel(b, nir_flt_imm(b, q, 1.0f), q,
+      nir_bcsel(b, nir_flt_imm(b, q, 3.0f),
+                nir_fsub(b, nir_imm_float(b, 2.0f), q), nir_fadd_imm(b, q, -4.0f)));
+   return nir_fmul(b, p, nir_fsin_factor_agx(b, p));
+}
+
 static bool
 math_filter(const nir_instr *instr, UNUSED const void *data)
 {
@@ -126,6 +148,9 @@ lower_math(nir_builder *b, nir_instr *instr, UNUSED void *data)
          components[i] = nir_fsub(b,
             nir_b2f32(b, nir_flt(b, nir_imm_float(b, 0), x)),
             nir_b2f32(b, nir_flt(b, x, nir_imm_float(b, 0))));
+      } else if (b->shader->options && b->shader->options->agx_graphics_math) {
+         components[i] = lower_wrapped_graphics_sincos(
+            b, x, alu->op == nir_op_fcos);
       } else if (b->shader->info.stage == MESA_SHADER_VERTEX ||
                  b->shader->info.stage == MESA_SHADER_FRAGMENT) {
          components[i] = lower_graphics_sincos(b, x, alu->op == nir_op_fcos);

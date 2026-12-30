@@ -4896,11 +4896,21 @@ pack_predicate_compare(const struct agx_apple9_vir_instr *instruction,
    /* EXP-M4-46's native loop latches use control 0x23 even when the compare
     * operands are dead at the latch.  The 0x08/0x10 source-release controls
     * are hardware-proven only for the ordinary 0xc0-tail predicate forms;
-    * do not extrapolate them to the loop-tail form. */
+    * do not extrapolate them to the loop-tail form.
+    *
+    * The controls were only probed for the combinations 0x22 (retain both),
+    * 0x32 (release src1) and 0x3a (release both).  Releasing only src0
+    * (control 0x2a, live_after_mask == 0x2) miscompiles on T8132: a short
+    * predicate compare at the vktuner scene gate selected 0x2a and every
+    * pixel fell out of the shading branch.  When only src0 is dead, retain
+    * both sources (0x22) instead; retaining a dead source is conservative
+    * and matches the proven both-live form. */
    if (!loop_form) {
-      if (!(instruction->live_after_mask & BITFIELD_BIT(0)))
-         control |= 0x08;
-      if (!(instruction->live_after_mask & BITFIELD_BIT(1)))
+      const bool keep_src0 = instruction->live_after_mask & BITFIELD_BIT(0);
+      const bool keep_src1 = instruction->live_after_mask & BITFIELD_BIT(1);
+      if (!keep_src0 && !keep_src1)
+         control |= 0x18;
+      else if (!keep_src1)
          control |= 0x10;
    }
 
