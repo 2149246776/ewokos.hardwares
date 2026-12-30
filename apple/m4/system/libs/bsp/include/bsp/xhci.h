@@ -118,6 +118,9 @@ struct xhci_hc {
 	uint64_t erst_phys;
 	/* pending command completion */
 	bool     cmd_done;
+	/* a command is in flight: nested commands (from the wait-drain hook's
+	   int-in error recovery) must not clobber the pending command state */
+	bool     cmd_busy;
 	uint64_t cmd_trb_phys;
 	uint8_t  cmd_code;
 	uint8_t  cmd_slot;
@@ -136,6 +139,13 @@ struct xhci_hc {
  */
 int   xhci_dma_init(void);
 void xhci_get_wait_stats(usbmsc_stats_t* stats);
+/* Cooperative hook called inside long command/transfer/port-reset waits so
+ * the policy layer can pump HID input while a dead device sits out its
+ * timeouts on the shared poll thread. Runs with the caller's lock held:
+ * the hook must NOT unlock (unlike the MSC bulk yield hook). */
+void xhci_set_wait_hook(void (*fn)(void));
+/* sleep ms in 1ms steps, pumping the wait hook (HID drain) as it goes */
+void xhci_wait_drain_ms(uint32_t ms);
 
 /* controller */
 int  xhci_init(xhci_hc_t* hc, int id, ewokos_addr_t cap_base,

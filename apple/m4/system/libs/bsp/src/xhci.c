@@ -183,6 +183,43 @@ static inline uint64_t now_ms(void) {
     return kernel_tic_ms(0);
 }
 
+/* Wait-drain hook: a dead device's attach burns the full reset/command/
+ * control timeouts (500-1000ms each) on the same thread that dispatches
+ * HID, freezing the mouse for the whole window. The policy layer registers
+ * a drain that pumps HID reports here. It runs with usb_lock held, so it
+ * must not unlock; nested BSP entry is limited to event processing and
+ * int-in re-arm. A nested command (int-in error recovery) is rejected by
+ * cmd_busy so it cannot clobber the pending command's ring state. */
+static void (*_wait_hook)(void);
+static bool _wait_hook_busy;
+static uint64_t _wait_drain_next_ms;
+
+void xhci_set_wait_hook(void (*fn)(void)) {
+    _wait_hook = fn;
+}
+
+static void xhci_wait_drain(void) {
+    if (_wait_hook == NULL || _wait_hook_busy)
+        return;
+    uint64_t now = now_ms();
+    if (now < _wait_drain_next_ms)
+        return;
+    _wait_drain_next_ms = now + 10;
+    _wait_hook_busy = true;
+    _wait_hook();
+    _wait_hook_busy = false;
+}
+
+/* drained sleep for BSP wait loops outside xhci.c (e.g. the MSC
+   test-unit-ready spin-up window): 1ms steps with the same throttled
+   HID pump the in-driver waits use */
+void xhci_wait_drain_ms(uint32_t ms) {
+    for (uint32_t i = 0; i < ms; ++i) {
+        xhci_wait_drain();
+        usleep(1000);
+    }
+}
+
 static inline void w64(ewokos_addr_t addr, uint64_t val) {
     put32(addr, (uint32_t)val);
     put32(addr + 4, (uint32_t)(val >> 32));
@@ -558,6 +595,7 @@ static void cmd_abort(xhci_hc_t* hc) {
             return;
         }
         xhci_process_events(hc);
+        xhci_wait_drain();
         usleep(100);
     }
     /* drain the Command Ring Stopped/Aborted events the abort generated */
@@ -573,9 +611,10 @@ static void cmd_abort(xhci_hc_t* hc) {
 /* submit one command TRB and poll for its completion event */
 static int xhci_cmd(xhci_hc_t* hc, uint32_t d0, uint32_t d1, uint32_t d2,
         uint32_t d3, uint8_t* slot_out) {
-    if (hc->failed) {
+    if (hc->failed || hc->cmd_busy) {
         return -1;
     }
+    hc->cmd_busy = true;
     hc->cmd_done = false;
     hc->cmd_trb_phys = ring_push(hc->cmd, hc->cmd_phys,
             &hc->cmd_enq, &hc->cmd_cycle, false, d0, d1, d2, d3);
@@ -590,15 +629,19 @@ static int xhci_cmd(xhci_hc_t* hc, uint32_t d0, uint32_t d1, uint32_t d2,
         /* xhci_process_events() only reads USBSTS when an event is
            visible; a fatal error that posts none must be caught here */
         if (hc_check_fatal(hc)) {
+            hc->cmd_busy = false;
             return -1;
         }
         if (now_ms() > deadline) {
             slog("xhci%d: cmd type=%u timeout\n", hc->id, TRB_GET_TYPE(d3));
             cmd_abort(hc);
+            hc->cmd_busy = false;
             return -1;
         }
+        xhci_wait_drain();
         usleep(100);
     }
+    hc->cmd_busy = false;
     if (slot_out != NULL) {
         *slot_out = hc->cmd_slot;
     }
@@ -803,13 +846,18 @@ int xhci_port_reset(xhci_hc_t* hc, int port) {
         if (now_ms() > deadline) {
             return -1;
         }
+        xhci_wait_drain();
         usleep(1000);
     }
     sc = get32(hc->op + XHCI_PORTSC(port));
     if ((sc & PORTSC_PED) == 0 || (sc & PORTSC_CCS) == 0) {
         return -1;
     }
-    usleep(50000);
+    /* TRSTRCY settle, drained in 1ms steps so HID keeps flowing */
+    for (int i = 0; i < 50; ++i) {
+        xhci_wait_drain();
+        usleep(1000);
+    }
     return (int)PORTSC_SPEED(sc);
 }
 
@@ -1073,6 +1121,7 @@ static int ep_wait(xhci_dev_t* dev, xhci_ep_t* ep, uint32_t timeout_ms) {
         if (now_ns - poll_mark < 80000ULL)
             continue;
         _wait_pauses++;
+        xhci_wait_drain();
         usleep(100);
         poll_mark = now_ns;
     }

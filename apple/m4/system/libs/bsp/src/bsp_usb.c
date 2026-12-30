@@ -651,6 +651,10 @@ void bsp_usb_prescan(void) {
         bsp_usbc_poll();
 }
 
+void bsp_usb_set_wait_hook(void (*fn)(void)) {
+    xhci_set_wait_hook(fn);
+}
+
 void bsp_usb_poll(void) {
     uint32_t irq_pending = __atomic_exchange_n(&_xhc_irq_pending, 0,
             __ATOMIC_ACQUIRE);
@@ -1358,7 +1362,7 @@ static int msc_attach(bsp_usb_dev_t* dev, uint8_t iface_num,
             if (ready == 0) {
                 break;
             }
-            usleep(100000);
+            xhci_wait_drain_ms(100);
         }
         if (ready != 0) {
             slog("bsp_usb: msc not_ready addr=%u\n", dev->addr);
